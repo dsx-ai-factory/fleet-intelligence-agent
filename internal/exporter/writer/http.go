@@ -340,8 +340,8 @@ func (w *httpWriter) isUnauthorizedError(err error) bool {
 
 // isRetryableError reports whether a failed OTLP request can succeed when it is
 // sent again. Errors without an HTTP response, such as a refused connection or a
-// timeout, are retried. Of the HTTP errors, only 429, 502, 503 and 504 are
-// retried. Other statuses, such as 400, 401, 403, 404 and 500, return the same
+// timeout, are retried. Of the HTTP errors, only 429, 500, 502, 503 and 504 are
+// retried. Other statuses, such as 400, 401, 403, 404 and 501, return the same
 // result on every attempt. A 401 gets one retry with a refreshed JWT before this
 // check, so a second 401 means the refreshed token was rejected too.
 func isRetryableError(err error) bool {
@@ -355,6 +355,7 @@ func isRetryableError(err error) bool {
 func isRetryableStatus(code int) bool {
 	switch code {
 	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout:
@@ -366,7 +367,7 @@ func isRetryableStatus(code int) bool {
 
 // isRetryableRefreshError reports whether a failed JWT refresh can succeed on a
 // later attempt: the backend could not be reached or timed out, or it answered
-// 429, 502, 503 or 504. A rejected SAK token or missing enrollment data cannot.
+// 429, 500, 502, 503 or 504. A rejected SAK token or missing enrollment data cannot.
 func isRetryableRefreshError(err error) bool {
 	var statusErr *backendclient.HTTPStatusError
 	if errors.As(err, &statusErr) {

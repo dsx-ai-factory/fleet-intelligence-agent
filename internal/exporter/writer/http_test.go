@@ -246,7 +246,7 @@ func TestHTTPWriter_Send_RetryOnFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
 		if attempts < 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusInternalServerError)
 		} else {
 			w.WriteHeader(http.StatusOK)
 		}
@@ -286,7 +286,7 @@ func TestHTTPWriter_Send_RetryExhausted(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
-		w.WriteHeader(http.StatusServiceUnavailable)
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
 
@@ -664,7 +664,7 @@ func TestHTTPWriter_Send_NonRetryableStatus(t *testing.T) {
 		http.StatusBadRequest,
 		http.StatusForbidden,
 		http.StatusNotFound,
-		http.StatusInternalServerError,
+		http.StatusNotImplemented,
 	} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			t.Parallel()
@@ -706,6 +706,7 @@ func TestHTTPWriter_Send_NonRetryableStatus(t *testing.T) {
 func TestHTTPWriter_Send_RetryableStatus(t *testing.T) {
 	for _, status := range []int{
 		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout,
@@ -756,6 +757,7 @@ func TestIsRetryableError(t *testing.T) {
 		{name: "transport_error", err: assert.AnError, want: true},
 		{name: "401", err: &HTTPError{StatusCode: http.StatusUnauthorized}, want: false},
 		{name: "429", err: &HTTPError{StatusCode: http.StatusTooManyRequests}, want: true},
+		{name: "500", err: &HTTPError{StatusCode: http.StatusInternalServerError}, want: true},
 		{name: "502", err: &HTTPError{StatusCode: http.StatusBadGateway}, want: true},
 		{name: "503", err: &HTTPError{StatusCode: http.StatusServiceUnavailable}, want: true},
 		{name: "504", err: &HTTPError{StatusCode: http.StatusGatewayTimeout}, want: true},
@@ -764,7 +766,7 @@ func TestIsRetryableError(t *testing.T) {
 		{name: "400", err: &HTTPError{StatusCode: http.StatusBadRequest}, want: false},
 		{name: "403", err: &HTTPError{StatusCode: http.StatusForbidden}, want: false},
 		{name: "404", err: &HTTPError{StatusCode: http.StatusNotFound}, want: false},
-		{name: "500", err: &HTTPError{StatusCode: http.StatusInternalServerError}, want: false},
+		{name: "501", err: &HTTPError{StatusCode: http.StatusNotImplemented}, want: false},
 	}
 
 	for _, tt := range tests {
@@ -852,6 +854,7 @@ func refreshTest(t *testing.T, maxRetries int, refresh func(call int32) (string,
 // temporarily unavailable or does not answer in time.
 func temporaryRefreshErrors() map[string]error {
 	return map[string]error{
+		"500": fmt.Errorf("failed to refresh JWT token: %w", &backendclient.HTTPStatusError{StatusCode: http.StatusInternalServerError}),
 		"503": fmt.Errorf("failed to refresh JWT token: %w", &backendclient.HTTPStatusError{StatusCode: http.StatusServiceUnavailable}),
 		"503 with an oversized body": fmt.Errorf("failed to refresh JWT token: %w", fmt.Errorf("%w; %w",
 			&backendclient.HTTPStatusError{StatusCode: http.StatusServiceUnavailable}, errors.New("backend response too large (max 1048576 bytes)"))),
