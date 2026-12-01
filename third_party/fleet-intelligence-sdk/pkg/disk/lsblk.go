@@ -47,23 +47,22 @@ var (
 type BlockDevices []BlockDevice
 
 // BlockDevice represents output of lsblk command for a device.
+// Only columns with a consumer are modeled; see lsblkFlags.
 type BlockDevice struct {
-	Name             string        `json:"name,omitempty"`
-	ParentDeviceName string        `json:"parent_device_name,omitempty"`
-	Type             string        `json:"type,omitempty"`
-	Size             CustomUint64  `json:"size,omitempty"`
-	Rota             CustomBool    `json:"-"` // Deprecated: ignored by collection and serialization.
-	Serial           string        `json:"-"` // Deprecated: ignored by collection and serialization.
-	WWN              string        `json:"wwn,omitempty"`
-	Vendor           string        `json:"-"` // Deprecated: ignored by collection and serialization.
-	Model            string        `json:"model,omitempty"`
-	Rev              string        `json:"-"` // Deprecated: ignored by collection and serialization.
-	MountPoint       string        `json:"mountpoint,omitempty"`
-	FSType           string        `json:"fstype,omitempty"`
-	FSUsed           CustomUint64  `json:"fsused,omitempty"`
-	PartUUID         string        `json:"partuuid,omitempty"`
-	PKName           string        `json:"-"`
-	Children         []BlockDevice `json:"children,omitempty"`
+	Name             string       `json:"name,omitempty"`
+	ParentDeviceName string       `json:"parent_device_name,omitempty"`
+	Type             string       `json:"type,omitempty"`
+	Size             CustomUint64 `json:"size,omitempty"`
+	WWN              string       `json:"wwn,omitempty"`
+	Model            string       `json:"model,omitempty"`
+	MountPoint       string       `json:"mountpoint,omitempty"`
+	FSType           string       `json:"fstype,omitempty"`
+	FSUsed           CustomUint64 `json:"fsused,omitempty"`
+	PartUUID         string       `json:"partuuid,omitempty"`
+	// PKName is only populated by the legacy pairs parser and is never
+	// requested from lsblk; it feeds buildDiskHierarchy.
+	PKName   string        `json:"-"`
+	Children []BlockDevice `json:"children,omitempty"`
 }
 
 // GetBlockDevicesWithLsblk run "lsblk" command for device and construct BlockDevice struct based on output

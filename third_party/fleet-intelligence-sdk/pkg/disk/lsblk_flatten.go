@@ -20,12 +20,8 @@ type FlattenedBlockDevice struct {
 	Name       string `json:"name,omitempty"`
 	Type       string `json:"type,omitempty"`
 	Size       uint64 `json:"size,omitempty"`
-	Rota       bool   `json:"-"` // Deprecated: ignored by collection and serialization.
-	Serial     string `json:"-"` // Deprecated: ignored by collection and serialization.
 	WWN        string `json:"wwn,omitempty"`
-	Vendor     string `json:"-"` // Deprecated: ignored by collection and serialization.
 	Model      string `json:"model,omitempty"`
-	Rev        string `json:"-"` // Deprecated: ignored by collection and serialization.
 	MountPoint string `json:"mountpoint,omitempty"`
 	FSType     string `json:"fstype,omitempty"`
 	FSUsed     uint64 `json:"fsused,omitempty"`

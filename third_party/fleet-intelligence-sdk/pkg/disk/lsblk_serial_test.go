@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 
-	apiv1 "github.com/NVIDIA/fleet-intelligence-sdk/api/v1"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 )
 
@@ -109,7 +108,6 @@ func TestParseLsblkJSONDropsSerial(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, devs, 1)
 	assert.Equal(t, "eui.0025385b71b2c0e5", devs[0].WWN)
-	assert.Empty(t, devs[0].Serial)
 
 	raw, err := json.Marshal(devs[0])
 	require.NoError(t, err)
@@ -130,28 +128,10 @@ func TestParseLsblkPairsDropsSerial(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, devs, 1)
 	assert.Equal(t, "0x50014ee2b8f0a1b2", devs[0].WWN)
-	assert.Empty(t, devs[0].Serial)
 
 	raw, err := json.Marshal(devs[0])
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), serial)
-}
-
-func TestDeprecatedDiskFieldsStayOutOfJSON(t *testing.T) {
-	for _, device := range []any{
-		&BlockDevice{Rota: CustomBool{true}, Serial: "sn", Vendor: "v", Rev: "r", Model: "m"},
-		&FlattenedBlockDevice{Rota: true, Serial: "sn", Vendor: "v", Rev: "r", Model: "m"},
-		&apiv1.MachineDiskDevice{Rota: true, Serial: "sn", Vendor: "v", Rev: "r", Model: "m"},
-	} {
-		raw, err := json.Marshal(device)
-		require.NoError(t, err)
-		var fields map[string]any
-		require.NoError(t, json.Unmarshal(raw, &fields))
-		assert.Equal(t, "m", fields["model"])
-		for _, key := range []string{"rota", "serial", "vendor", "rev"} {
-			assert.NotContains(t, fields, key, "%T", device)
-		}
-	}
 }
 
 func TestLsblkDiagnosticsOmitCommandOutput(t *testing.T) {
