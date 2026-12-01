@@ -4,63 +4,49 @@
 package host
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// GetDmidecodeUUID must ask dmidecode for the system UUID only. Requesting the
-// whole "-t system" block also pulls the system serial number and product name
-// into the process output, which can surface in error messages.
-func TestGetDmidecodeUUIDRequestsOnlySystemUUID(t *testing.T) {
+func TestGetDmidecodeUUID(t *testing.T) {
 	const want = "4c4c4544-0053-5210-8038-c8c04f583034"
-
-	prevLocate, prevExec := dmidecodeLocate, dmidecodeExec
-	t.Cleanup(func() { dmidecodeLocate, dmidecodeExec = prevLocate, prevExec })
-
-	dmidecodeLocate = func(string) (string, error) { return "/usr/sbin/dmidecode", nil }
-
-	var gotArgs []string
-	dmidecodeExec = func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		gotArgs = append([]string(nil), args...)
-		return exec.CommandContext(ctx, "printf", "%s\n", want)
+	const secret = "PRIVATE-HARDWARE-ID"
+	const stub = `#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = -s ] && [ "$2" = system-uuid ] || exit 2
+printf '%s\n' "$DMI_STDOUT"
+printf '%s\n' "$DMI_STDERR" >&2
+exit "$DMI_STATUS"
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dmidecode"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
 	}
+	t.Setenv("PATH", dir)
+	t.Setenv("DMI_STDERR", secret)
 
-	got, err := GetDmidecodeUUID(context.Background())
-	if err != nil {
-		t.Fatalf("GetDmidecodeUUID() error = %v", err)
-	}
-	if got != want {
-		t.Errorf("GetDmidecodeUUID() = %q, want %q", got, want)
-	}
-	if len(gotArgs) != 2 || gotArgs[0] != "-s" || gotArgs[1] != "system-uuid" {
-		t.Errorf("dmidecode args = %q, want [\"-s\" \"system-uuid\"]", gotArgs)
-	}
-}
-
-// A failed dmidecode run must not echo its output: with the old "-t system"
-// invocation that output contained the system serial number and product name.
-func TestGetDmidecodeUUIDErrorOmitsCommandOutput(t *testing.T) {
-	const secret = "SECRET-SERIAL-NUMBER"
-
-	prevLocate, prevExec := dmidecodeLocate, dmidecodeExec
-	t.Cleanup(func() { dmidecodeLocate, dmidecodeExec = prevLocate, prevExec })
-
-	dmidecodeLocate = func(string) (string, error) { return "/usr/sbin/dmidecode", nil }
-	dmidecodeExec = func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "sh", "-c", "echo 'Serial Number: "+secret+"'; exit 1")
-	}
-
-	_, err := GetDmidecodeUUID(context.Background())
-	if err == nil {
-		t.Fatal("GetDmidecodeUUID() error = nil, want failure")
-	}
-	if strings.Contains(err.Error(), secret) {
-		t.Errorf("error message leaks command output: %v", err)
+	for _, tc := range []struct {
+		name, stdout, status, want string
+	}{
+		{"valid with stderr warning", want, "0", want},
+		{"SMBIOS comment on stdout", "# SMBIOS warning\n#\n" + want, "0", want},
+		{"invalid output", secret, "0", ""},
+		{"only a comment", "# " + secret, "0", ""},
+		{"command failed", secret, "1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DMI_STDOUT", tc.stdout)
+			t.Setenv("DMI_STATUS", tc.status)
+			got, err := GetDmidecodeUUID(t.Context())
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("GetDmidecodeUUID() = (%q, %v), want %q", got, err, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), secret) {
+				t.Fatalf("error contains command output: %v", err)
+			}
+		})
 	}
 }
 

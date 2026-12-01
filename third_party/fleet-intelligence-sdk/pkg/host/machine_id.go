@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -17,13 +18,6 @@ import (
 	"github.com/google/uuid"
 )
 
-var (
-	// dmidecodeLocate resolves the dmidecode binary; replaced in tests.
-	dmidecodeLocate = file.LocateExecutable
-	// dmidecodeExec runs dmidecode; replaced in tests to inspect arguments.
-	dmidecodeExec = exec.CommandContext
-)
-
 // GetDmidecodeUUID reads the SMBIOS/DMI system UUID.
 //
 // It asks dmidecode for the single "system-uuid" string instead of dumping the
@@ -31,17 +25,26 @@ var (
 // and product name, and dmidecode output can end up in an error message, so
 // requesting it would pull identifiers this package never reads.
 func GetDmidecodeUUID(ctx context.Context) (string, error) {
-	dmidecodePath, err := dmidecodeLocate("dmidecode")
+	dmidecodePath, err := file.LocateExecutable("dmidecode")
 	if err != nil {
 		return "", errors.New("dmidecode not found")
 	}
 
-	output, err := dmidecodeExec(ctx, dmidecodePath, "-s", "system-uuid").CombinedOutput()
-	value := strings.TrimSpace(string(output))
+	cmd := exec.CommandContext(ctx, dmidecodePath, "-s", "system-uuid")
+	cmd.Stderr = io.Discard
+	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to read dmidecode system uuid: %w", err)
 	}
 
+	// Some dmidecode versions prepend SMBIOS warnings as comment lines.
+	var value string
+	for line := range strings.SplitSeq(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			value = line
+		}
+	}
 	if err := validateDmidecodeUUID(value); err != nil {
 		return "", err
 	}
@@ -54,8 +57,8 @@ func validateDmidecodeUUID(id string) error {
 	if trimmed == "" {
 		return errors.New("dmidecode UUID not found")
 	}
-	if _, err := uuid.Parse(trimmed); err != nil {
-		return fmt.Errorf("invalid UUID from dmidecode %q: %w", trimmed, err)
+	if _, err := uuid.Parse(trimmed); err != nil || len(trimmed) != 36 {
+		return errors.New("invalid UUID from dmidecode")
 	}
 	return nil
 }
