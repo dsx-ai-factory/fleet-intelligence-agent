@@ -464,6 +464,6 @@ func TestEmptyAndNullScenarios(t *testing.T) {
 		assert.Equal(t, 1, len(devs))
 		assert.Equal(t, "/dev/sda", devs[0].Name)
 		assert.Equal(t, uint64(0), devs[0].Size.Uint64)
-		assert.Equal(t, false, devs[0].Rota.Bool)
+		assert.Equal(t, uint64(0), devs[0].FSUsed.Uint64)
 	})
 }

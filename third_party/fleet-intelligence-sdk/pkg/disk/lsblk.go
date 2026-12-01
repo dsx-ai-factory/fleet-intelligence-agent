@@ -46,24 +46,23 @@ var (
 
 type BlockDevices []BlockDevice
 
-// BlockDevice represents output of lsblk command for a device
+// BlockDevice represents output of lsblk command for a device.
+// Only columns with a consumer are modeled; see lsblkFlags.
 type BlockDevice struct {
-	Name             string        `json:"name,omitempty"`
-	ParentDeviceName string        `json:"parent_device_name,omitempty"`
-	Type             string        `json:"type,omitempty"`
-	Size             CustomUint64  `json:"size,omitempty"`
-	Rota             CustomBool    `json:"rota,omitempty"`
-	Serial           string        `json:"serial,omitempty"`
-	WWN              string        `json:"wwn,omitempty"`
-	Vendor           string        `json:"vendor,omitempty"`
-	Model            string        `json:"model,omitempty"`
-	Rev              string        `json:"rev,omitempty"`
-	MountPoint       string        `json:"mountpoint,omitempty"`
-	FSType           string        `json:"fstype,omitempty"`
-	FSUsed           CustomUint64  `json:"fsused,omitempty"`
-	PartUUID         string        `json:"partuuid,omitempty"`
-	PKName           string        `json:"-"`
-	Children         []BlockDevice `json:"children,omitempty"`
+	Name             string       `json:"name,omitempty"`
+	ParentDeviceName string       `json:"parent_device_name,omitempty"`
+	Type             string       `json:"type,omitempty"`
+	Size             CustomUint64 `json:"size,omitempty"`
+	WWN              string       `json:"wwn,omitempty"`
+	Model            string       `json:"model,omitempty"`
+	MountPoint       string       `json:"mountpoint,omitempty"`
+	FSType           string       `json:"fstype,omitempty"`
+	FSUsed           CustomUint64 `json:"fsused,omitempty"`
+	PartUUID         string       `json:"partuuid,omitempty"`
+	// PKName is only populated by the legacy pairs parser and is never
+	// requested from lsblk; it feeds buildDiskHierarchy.
+	PKName   string        `json:"-"`
+	Children []BlockDevice `json:"children,omitempty"`
 }
 
 // GetBlockDevicesWithLsblk run "lsblk" command for device and construct BlockDevice struct based on output
@@ -113,9 +112,17 @@ func getBlockDevicesWithLsblk(
 const (
 	lsblkVersionFlags = "--version"
 	// lsblkFlags adds device name, if add empty string - command will print info about all devices
-	lsblkFlags = "--paths --bytes --fs --output NAME,TYPE,SIZE,ROTA,SERIAL,WWN,VENDOR,MODEL,REV,MOUNTPOINT,FSTYPE,FSUSED,PARTUUID"
+	//
+	// This column list is an allowlist, not a convenience. The disk component
+	// exports its full check result as OTLP log attributes, so every column
+	// requested here can reach the backend. Only request a column when a
+	// consumer actually reads it.
+	//
+	// SERIAL is absent on purpose: a drive serial number identifies one
+	// physical unit and no Fleet Intelligence contract needs it.
+	lsblkFlags = "--paths --bytes --fs --output NAME,TYPE,SIZE,WWN,MODEL,MOUNTPOINT,FSTYPE,FSUSED,PARTUUID"
 	// lsblkFlagsLegacy is for versions that don't support FSUSED (added in util-linux 2.33)
-	lsblkFlagsLegacy = "--paths --bytes --fs --output NAME,TYPE,SIZE,ROTA,SERIAL,WWN,VENDOR,MODEL,REV,MOUNTPOINT,FSTYPE,PARTUUID"
+	lsblkFlagsLegacy = "--paths --bytes --fs --output NAME,TYPE,SIZE,WWN,MODEL,MOUNTPOINT,FSTYPE,PARTUUID"
 	// lsblkJsonFlag lsblk from version 2.27 support json response
 	lsblkJsonFlag = "--json"
 	// lsblkMinSupportJsonVersion lsblk from version 2.27 support json response
@@ -430,18 +437,10 @@ func parseLineToDisk(line string) (BlockDevice, error) {
 			disk.Type = value
 		case "SIZE":
 			disk.Size = toCustomUint64(value)
-		case "ROTA":
-			disk.Rota = toCustomBool(value)
-		case "SERIAL":
-			disk.Serial = value
 		case "WWN":
 			disk.WWN = value
-		case "VENDOR":
-			disk.Vendor = value
 		case "MODEL":
 			disk.Model = value
-		case "REV":
-			disk.Rev = value
 		case "MOUNTPOINT":
 			disk.MountPoint = value
 		case "FSTYPE":
@@ -610,7 +609,8 @@ func toCustomUint64(value string) CustomUint64 {
 	return CustomUint64{n}
 }
 
-// CustomBool to handle Rota lsblk output - true/false or "1"/"0"
+// CustomBool handles boolean lsblk columns that render as true/false or "1"/"0".
+// Retained for API compatibility; no column is currently modeled with it.
 type CustomBool struct {
 	Bool bool
 }
@@ -632,12 +632,4 @@ func (cb *CustomBool) UnmarshalJSON(data []byte) error {
 	default:
 		return errors.New("CustomBool: parsing \"" + string(data) + "\": unknown value")
 	}
-}
-
-func toCustomBool(value string) CustomBool {
-	n, err := strconv.ParseBool(value)
-	if err != nil {
-		return CustomBool{}
-	}
-	return CustomBool{n}
 }
