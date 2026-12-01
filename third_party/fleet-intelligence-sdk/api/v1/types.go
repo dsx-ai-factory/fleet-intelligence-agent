@@ -529,8 +529,12 @@ type MachineDiskDevice struct {
 	Type       string   `json:"type,omitempty"`
 	Size       int64    `json:"size,omitempty"`
 	Used       int64    `json:"used,omitempty"`
+	Rota       bool     `json:"-"` // Deprecated: ignored by collection and serialization.
+	Serial     string   `json:"-"` // Deprecated: ignored by collection and serialization.
 	WWN        string   `json:"wwn,omitempty"`
+	Vendor     string   `json:"-"` // Deprecated: ignored by collection and serialization.
 	Model      string   `json:"model,omitempty"`
+	Rev        string   `json:"-"` // Deprecated: ignored by collection and serialization.
 	MountPoint string   `json:"mountPoint,omitempty"`
 	FSType     string   `json:"fsType,omitempty"`
 	PartUUID   string   `json:"partUUID,omitempty"`

@@ -47,22 +47,23 @@ var (
 type BlockDevices []BlockDevice
 
 // BlockDevice represents output of lsblk command for a device.
-// Only columns with a consumer are modeled; see lsblkFlags.
 type BlockDevice struct {
-	Name             string       `json:"name,omitempty"`
-	ParentDeviceName string       `json:"parent_device_name,omitempty"`
-	Type             string       `json:"type,omitempty"`
-	Size             CustomUint64 `json:"size,omitempty"`
-	WWN              string       `json:"wwn,omitempty"`
-	Model            string       `json:"model,omitempty"`
-	MountPoint       string       `json:"mountpoint,omitempty"`
-	FSType           string       `json:"fstype,omitempty"`
-	FSUsed           CustomUint64 `json:"fsused,omitempty"`
-	PartUUID         string       `json:"partuuid,omitempty"`
-	// PKName is only populated by the legacy pairs parser and is never
-	// requested from lsblk; it feeds buildDiskHierarchy.
-	PKName   string        `json:"-"`
-	Children []BlockDevice `json:"children,omitempty"`
+	Name             string        `json:"name,omitempty"`
+	ParentDeviceName string        `json:"parent_device_name,omitempty"`
+	Type             string        `json:"type,omitempty"`
+	Size             CustomUint64  `json:"size,omitempty"`
+	Rota             CustomBool    `json:"-"` // Deprecated: ignored by collection and serialization.
+	Serial           string        `json:"-"` // Deprecated: ignored by collection and serialization.
+	WWN              string        `json:"wwn,omitempty"`
+	Vendor           string        `json:"-"` // Deprecated: ignored by collection and serialization.
+	Model            string        `json:"model,omitempty"`
+	Rev              string        `json:"-"` // Deprecated: ignored by collection and serialization.
+	MountPoint       string        `json:"mountpoint,omitempty"`
+	FSType           string        `json:"fstype,omitempty"`
+	FSUsed           CustomUint64  `json:"fsused,omitempty"`
+	PartUUID         string        `json:"partuuid,omitempty"`
+	PKName           string        `json:"-"`
+	Children         []BlockDevice `json:"children,omitempty"`
 }
 
 // GetBlockDevicesWithLsblk run "lsblk" command for device and construct BlockDevice struct based on output
@@ -103,7 +104,7 @@ func getBlockDevicesWithLsblk(
 		return nil, err
 	}
 	if len(devs) == 0 {
-		log.Logger.Warnw("no block device found from lsblk command", "lsblk", lsblkBin, "flags", flags, "output", string(b))
+		log.Logger.Warnw("no block device found from lsblk command", "lsblk", lsblkBin, "flags", flags)
 	}
 
 	return devs, nil
@@ -164,14 +165,16 @@ func decideLsblkFlag(ctx context.Context, verOutput string) (string, func([]byte
 		}
 	}
 
-	return "", nil, fmt.Errorf("failed to parse 'lsblk --version' output: %q", verOutput)
+	return "", nil, errors.New("failed to parse lsblk version")
 }
 
 // executeLsblkCommand executes the lsblk command and returns its output.
 // This is a separate function to make it mockable for testing.
 func executeLsblkCommand(ctx context.Context, lsblkBin string, flags string) ([]byte, error) {
 	args := strings.Fields(flags)
-	b, err := exec.CommandContext(ctx, lsblkBin, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, lsblkBin, args...)
+	cmd.Stderr = io.Discard
+	b, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("failed to run lsblk command: %w", err)
 	}
@@ -185,7 +188,9 @@ func getLsblkBinPathAndVersion(ctx context.Context) (string, string, error) {
 		return "", "", err
 	}
 
-	output, err := exec.CommandContext(ctx, lsblkBin, lsblkVersionFlags).CombinedOutput()
+	cmd := exec.CommandContext(ctx, lsblkBin, lsblkVersionFlags)
+	cmd.Stderr = io.Discard
+	output, err := cmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("failed to check lsblk version: %w", err)
 	}
@@ -347,8 +352,7 @@ func parseLsblkJSON(ctx context.Context, b []byte, opts ...OpOption) (BlockDevic
 
 	raw := make(map[string][]BlockDevice, 1)
 	if err := json.Unmarshal(b, &raw); err != nil {
-		log.Logger.Debugw("failed to unmarshal lsblk output", "error", err, "bytes", len(b), "raw_input", string(b))
-		return nil, fmt.Errorf("failed to unmarshal lsblk output (len=%d): %w", len(b), err)
+		return nil, fmt.Errorf("failed to unmarshal lsblk output (len=%d)", len(b))
 	}
 
 	rawDevs, ok := raw[outputKey]

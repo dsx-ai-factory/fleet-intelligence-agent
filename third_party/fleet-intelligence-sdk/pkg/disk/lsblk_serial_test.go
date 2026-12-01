@@ -18,11 +18,17 @@ package disk
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
+
+	apiv1 "github.com/NVIDIA/fleet-intelligence-sdk/api/v1"
+	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 )
 
 // consumedLsblkColumns is the set of columns some consumer actually reads.
@@ -103,6 +109,7 @@ func TestParseLsblkJSONDropsSerial(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, devs, 1)
 	assert.Equal(t, "eui.0025385b71b2c0e5", devs[0].WWN)
+	assert.Empty(t, devs[0].Serial)
 
 	raw, err := json.Marshal(devs[0])
 	require.NoError(t, err)
@@ -123,8 +130,66 @@ func TestParseLsblkPairsDropsSerial(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, devs, 1)
 	assert.Equal(t, "0x50014ee2b8f0a1b2", devs[0].WWN)
+	assert.Empty(t, devs[0].Serial)
 
 	raw, err := json.Marshal(devs[0])
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), serial)
+}
+
+func TestDeprecatedDiskFieldsStayOutOfJSON(t *testing.T) {
+	for _, device := range []any{
+		&BlockDevice{Rota: CustomBool{true}, Serial: "sn", Vendor: "v", Rev: "r", Model: "m"},
+		&FlattenedBlockDevice{Rota: true, Serial: "sn", Vendor: "v", Rev: "r", Model: "m"},
+		&apiv1.MachineDiskDevice{Rota: true, Serial: "sn", Vendor: "v", Rev: "r", Model: "m"},
+	} {
+		raw, err := json.Marshal(device)
+		require.NoError(t, err)
+		var fields map[string]any
+		require.NoError(t, json.Unmarshal(raw, &fields))
+		assert.Equal(t, "m", fields["model"])
+		for _, key := range []string{"rota", "serial", "vendor", "rev"} {
+			assert.NotContains(t, fields, key, "%T", device)
+		}
+	}
+}
+
+func TestLsblkDiagnosticsOmitCommandOutput(t *testing.T) {
+	const secret = "PRIVATE-DRIVE-SERIAL"
+	const stub = `#!/bin/sh
+if [ "$1" = --version ]; then
+	printf '%s\n' 'lsblk 2.37'
+else
+	printf '%s\n' "$LSBLK_STDOUT"
+	printf '%s\n' "$LSBLK_STDERR" >&2
+fi
+`
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "lsblk"), []byte(stub), 0700))
+	t.Setenv("PATH", dir)
+	t.Setenv("LSBLK_STDERR", secret)
+
+	logFile := filepath.Join(dir, "collector.log")
+	cfg := log.DefaultLoggerConfig()
+	cfg.Level.SetLevel(zapcore.DebugLevel)
+	cfg.OutputPaths = []string{logFile}
+	oldLogger := log.Logger
+	log.Logger = log.CreateLoggerWithConfig(cfg)
+	t.Cleanup(func() { log.Logger = oldLogger })
+
+	t.Setenv("LSBLK_STDOUT", `{"blockdevices":[{"name":"sda","serial":"`+secret+`"}]}`)
+	devices, err := GetBlockDevicesWithLsblk(t.Context(), WithDeviceType(func(string) bool { return false }))
+	require.NoError(t, err)
+	assert.Empty(t, devices)
+
+	t.Setenv("LSBLK_STDOUT", `{"blockdevices":[{"serial":"`+secret+`"}`)
+	_, err = GetBlockDevicesWithLsblk(t.Context())
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	require.NoError(t, log.Logger.Sync())
+	data, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "no block device found")
+	assert.NotContains(t, string(data), secret)
 }
