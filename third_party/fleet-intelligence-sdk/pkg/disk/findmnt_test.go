@@ -7,9 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 )
 
 func TestFindMntRequestsOnlyConsumedColumns(t *testing.T) {
@@ -27,7 +26,9 @@ else
 fi
 `
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "findmnt"), []byte(stub), 0700))
+	if err := os.WriteFile(filepath.Join(dir, "findmnt"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir)
 	calls := filepath.Join(dir, "calls")
 	t.Setenv("FINDMNT_CALLS", calls)
@@ -35,33 +36,50 @@ fi
 	t.Setenv("NO_DF", "")
 
 	source, err := FindMntSource(t.Context(), "/data")
-	require.NoError(t, err)
-	require.Equal(t, "/dev/sda1", source)
-	require.Equal(t, "ext4", getFstypeFromFindmnt(t.Context(), "/data"))
+	if err != nil || source != "/dev/sda1" {
+		t.Fatalf("FindMntSource() = %q, %v; want /dev/sda1", source, err)
+	}
+	if fstype := getFstypeFromFindmnt(t.Context(), "/data"); fstype != "ext4" {
+		t.Errorf("getFstypeFromFindmnt() = %q, want ext4", fstype)
+	}
 	out, err := FindMnt(t.Context(), "/data")
-	require.NoError(t, err)
-	require.Len(t, out.Filesystems, 1)
-	require.Positive(t, out.Filesystems[0].SizeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Filesystems) != 1 || out.Filesystems[0].SizeBytes == 0 {
+		t.Fatalf("expected one filesystem with a positive size, got %+v", out.Filesystems)
+	}
 
 	t.Setenv("NO_DF", "yes")
 	out, err = FindMnt(t.Context(), "/data")
-	require.NoError(t, err)
-	require.Len(t, out.Filesystems, 1)
-	require.Equal(t, "/data", out.Filesystems[0].MountedPoint)
-	require.Zero(t, out.Filesystems[0].SizeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Filesystems) != 1 || out.Filesystems[0].MountedPoint != "/data" || out.Filesystems[0].SizeBytes != 0 {
+		t.Fatalf("expected /data with no usage after --df failed, got %+v", out.Filesystems)
+	}
 	got, err := os.ReadFile(calls)
-	require.NoError(t, err)
-	require.Equal(t, `--target /data --json --output SOURCE
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantCalls = `--target /data --json --output SOURCE
 --target /data --json --output FSTYPE
 --target /data --json --df --output TARGET,SOURCE,FSTYPE,SIZE,USED,AVAIL,USE%
 --target /data --json --df --output TARGET,SOURCE,FSTYPE,SIZE,USED,AVAIL,USE%
 --target /data --json --output TARGET,SOURCE,FSTYPE
-`, string(got))
+`
+	if string(got) != wantCalls {
+		t.Errorf("unexpected findmnt calls\ngot:\n%swant:\n%s", got, wantCalls)
+	}
 
 	t.Setenv("FINDMNT_FAIL", "yes")
 	_, err = FindMnt(t.Context(), "/data")
-	require.Error(t, err)
-	require.NotContains(t, err.Error(), "PRIVATE-MOUNT-OPTION")
+	if err == nil {
+		t.Fatal("expected failed findmnt command to return an error")
+	}
+	if strings.Contains(err.Error(), "PRIVATE-MOUNT-OPTION") {
+		t.Error("findmnt error contains private command output")
+	}
 }
 
 func TestParseFindMntOutput(t *testing.T) {

@@ -464,6 +464,8 @@ func TestEmptyAndNullScenarios(t *testing.T) {
 		assert.Equal(t, 1, len(devs))
 		assert.Equal(t, "/dev/sda", devs[0].Name)
 		assert.Equal(t, uint64(0), devs[0].Size.Uint64)
-		assert.Equal(t, uint64(0), devs[0].FSUsed.Uint64)
+		if got := devs[0].FSUsed.Uint64; got != 0 {
+			t.Errorf("FSUsed = %d, want 0", got)
+		}
 	})
 }
