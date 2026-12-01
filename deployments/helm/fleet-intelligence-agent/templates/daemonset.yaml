@@ -49,6 +49,10 @@ spec:
         {{- . | nindent 8 }}
       {{- end }}
     spec:
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       hostPID: {{ .Values.hostPID }}
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . | quote }}
@@ -100,8 +104,14 @@ spec:
               {{- if hasKey .Values.enroll "computeZone" }}
               --compute-zone {{ .Values.enroll.computeZone | quote }}
               {{- end }}
+          {{- $context := .Values.securityContext }}
+          {{- if hasKey .Values.enroll "securityContext" }}
+          {{- $context = index .Values.enroll "securityContext" }}
+          {{- end }}
+          {{- with $context }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             {{- range $name, $value := .Values.env }}
             {{- if ne (toString $value) "" }}
@@ -140,8 +150,14 @@ spec:
             - /usr/bin/fleetint
           args:
             - unenroll
+          {{- $context := .Values.securityContext }}
+          {{- if hasKey .Values.enroll "unenrollSecurityContext" }}
+          {{- $context = index .Values.enroll "unenrollSecurityContext" }}
+          {{- end }}
+          {{- with $context }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: dev
               mountPath: /dev
@@ -169,8 +185,10 @@ spec:
             - {{ printf "--hpc-job-mapping-dir=%s" (required "workloadAttribution.hpc.jobMappingDir is required when source is hpc" $hpcJobMappingDir) | quote }}
             - {{ printf "--hpc-gpu-identifier=%s" $hpcGPUIdentifier | quote }}
             {{- end }}
+          {{- with .Values.securityContext }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             {{- range $name, $value := .Values.env }}
             {{- if ne (toString $value) "" }}
