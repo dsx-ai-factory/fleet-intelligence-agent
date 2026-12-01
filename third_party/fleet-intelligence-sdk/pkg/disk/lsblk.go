@@ -39,7 +39,7 @@ import (
 
 // Mockable function variables for testing
 var (
-	findMntExecutor               = FindMnt
+	findMntExecutor               = findMntFstype
 	lsblkCommandExecutor          = executeLsblkCommand
 	getLsblkBinPathAndVersionFunc = getLsblkBinPathAndVersion
 )

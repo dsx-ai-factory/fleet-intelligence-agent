@@ -5,9 +5,64 @@ package disk
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestFindMntRequestsOnlyConsumedColumns(t *testing.T) {
+	const stub = `#!/bin/sh
+printf '%s\n' "$*" >> "$FINDMNT_CALLS"
+if [ "$FINDMNT_FAIL" = yes ]; then
+	echo "PRIVATE-MOUNT-OPTION" >&2
+	exit 1
+fi
+if [ "$4" = --df ]; then
+	[ "$NO_DF" = yes ] && exit 1
+	echo '{"filesystems":[{"target":"/data","size":"1G"}]}'
+else
+	echo '{"filesystems":[{"target":"/data","fstype":"ext4","source":"/dev/sda1[/data]"}]}'
+fi
+`
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "findmnt"), []byte(stub), 0700))
+	t.Setenv("PATH", dir)
+	calls := filepath.Join(dir, "calls")
+	t.Setenv("FINDMNT_CALLS", calls)
+	t.Setenv("FINDMNT_FAIL", "")
+	t.Setenv("NO_DF", "")
+
+	source, err := FindMntSource(t.Context(), "/data")
+	require.NoError(t, err)
+	require.Equal(t, "/dev/sda1", source)
+	require.Equal(t, "ext4", getFstypeFromFindmnt(t.Context(), "/data"))
+	out, err := FindMnt(t.Context(), "/data")
+	require.NoError(t, err)
+	require.Len(t, out.Filesystems, 1)
+	require.Positive(t, out.Filesystems[0].SizeBytes)
+
+	t.Setenv("NO_DF", "yes")
+	out, err = FindMnt(t.Context(), "/data")
+	require.NoError(t, err)
+	require.Len(t, out.Filesystems, 1)
+	require.Equal(t, "/data", out.Filesystems[0].MountedPoint)
+	require.Zero(t, out.Filesystems[0].SizeBytes)
+	got, err := os.ReadFile(calls)
+	require.NoError(t, err)
+	require.Equal(t, `--target /data --json --output SOURCE
+--target /data --json --output FSTYPE
+--target /data --json --df --output TARGET,SOURCE,FSTYPE,SIZE,USED,AVAIL,USE%
+--target /data --json --df --output TARGET,SOURCE,FSTYPE,SIZE,USED,AVAIL,USE%
+--target /data --json --output TARGET,SOURCE,FSTYPE
+`, string(got))
+
+	t.Setenv("FINDMNT_FAIL", "yes")
+	_, err = FindMnt(t.Context(), "/data")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "PRIVATE-MOUNT-OPTION")
+}
 
 func TestParseFindMntOutput(t *testing.T) {
 	for _, file := range []string{"findmnt.0.json", "findmnt.1.json"} {

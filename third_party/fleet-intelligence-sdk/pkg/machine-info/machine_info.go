@@ -511,12 +511,9 @@ func GetMachineDiskInfo(ctx context.Context) (*apiv1.MachineDiskInfo, error) {
 			return nil, serr
 		}
 		if serr == nil {
-			out, err := disk.FindMnt(ctx, "/var/lib/kubelet")
+			info.ContainerRootDisk, err = disk.FindMntSource(ctx, "/var/lib/kubelet")
 			if err != nil {
 				return nil, err
-			}
-			if len(out.Filesystems) > 0 && len(out.Filesystems[0].Sources) > 0 {
-				info.ContainerRootDisk = out.Filesystems[0].Sources[0]
 			}
 		}
 	}
