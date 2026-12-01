@@ -26,6 +26,7 @@ Common values (defaults from `values.yaml`):
 | `daemonset.annotations` | `{}` | DaemonSet annotations. |
 | `hostPID` | `true` | Use host PID namespace. |
 | `runtimeClassName` | `nvidia` | RuntimeClass for NVIDIA runtime. |
+| `podSecurityContext` | `{}` | Optional DaemonSet pod security context. |
 | `securityContext.privileged` | `true` | Run privileged. |
 | `securityContext.runAsUser` | `0` | Run as root. |
 | `securityContext.runAsGroup` | `0` | Run as root group. |
@@ -68,7 +69,8 @@ Common values (defaults from `values.yaml`):
 | `enroll.tokenValue` | `""` | Inline token value (optional). |
 | `enroll.nodeGroup` | `(not set)` | Optional `--node-group` enroll flag. Omit key to omit flag, set `""` to clear stored value. |
 | `enroll.computeZone` | `(not set)` | Optional `--compute-zone` enroll flag. Omit key to omit flag, set `""` to clear stored value. |
-| `enroll.securityContext.runAsUser` | `0` | Run enrollment init as root. |
+| `enroll.securityContext` | (inherits) | Full container security context override for enrollment. |
+| `enroll.unenrollSecurityContext` | (inherits) | Full container security context override for unenrollment. |
 | `ports.http` | `15133` | HTTP port. |
 | `resources.requests.cpu` | `100m` | CPU request. |
 | `resources.requests.memory` | `256Mi` | Memory request. |
@@ -145,6 +147,39 @@ Set `enroll.nodeGroup` / `enroll.computeZone` to pass optional enrollment metada
 
 See `docs/install-helm.md` for the enrollment flow and secret creation steps.
 
+### DaemonSet security context overrides
+
+The top-level `securityContext` applies to the agent and, by default, to the
+enrollment and unenrollment init containers. Set it to `null` to omit it
+for the agent and any inheriting init container.
+
+Omit `enroll.securityContext` or `enroll.unenrollSecurityContext` to inherit
+the top-level context. A nonempty map replaces it in full. Set either override
+to `null` or `{}` to omit the context for that init container. The existing
+`enroll.unenroll` boolean still controls whether the unenrollment init
+container runs.
+
+For example, this override runs the enrollment init container as a non-root
+UID while retaining the default context for the agent. The runtime image has
+no built-in non-root user, so the override must set an explicit UID/GID, and
+`/var/lib/fleetint` (mounted as a `hostPath`, created by kubelet as root on
+first use) must be writable by that UID/GID before this container starts —
+for example by pre-creating the directory on the host and `chown`-ing it.
+
+```yaml
+enroll:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]
+```
+
+Validate the permissions needed for GPU and host access, including access to
+existing enrollment state, before deploying a custom context.
+
 ## Notes
 
 - The chart assumes standalone DCGM HostEngine is enabled in NVIDIA GPU Operator
@@ -156,3 +191,37 @@ See `docs/install-helm.md` for the enrollment flow and secret creation steps.
   `nvidia.com/gpu.deploy.dcgm=true` (`ClusterPolicy`) or
   `nvidia.com/gpu.deploy.dcgm-dra=true` (`GPUCluster`). Set `affinity` to
   customize this rule, or set `nodeSelector` to use a custom selector instead.
+
+## OpenShift privileged SCC
+
+The chart does not grant the agent service account access to OpenShift's
+`privileged` SCC; bind it yourself if your cluster requires it. The agent's
+service account name is `serviceAccount.name` if set, otherwise the release
+fullname (`helm template ... | grep serviceAccountName` shows the rendered
+value). Grant access with:
+
+```bash
+oc adm policy add-scc-to-user privileged \
+  -z <service-account-name> -n <release-namespace>
+```
+
+or equivalently, apply a RoleBinding:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: <release-name>-privileged-scc
+  namespace: <release-namespace>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:privileged
+subjects:
+  - kind: ServiceAccount
+    name: <service-account-name>
+    namespace: <release-namespace>
+```
+
+Use a dedicated service account (not `default`) so the privileged grant is
+scoped to the agent.

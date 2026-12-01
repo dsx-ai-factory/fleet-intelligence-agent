@@ -37,6 +37,10 @@ daemonset:
 hostPID: true
 runtimeClassName: nvidia
 
+# Optional pod-level context for the DaemonSet.
+podSecurityContext: {}
+
+# Container context for the agent and inheriting init containers.
 securityContext:
   privileged: true
   runAsUser: 0
@@ -93,6 +97,10 @@ enroll:
   tokenSecretName: ""
   tokenSecretKey: "token"
   tokenValue: ""
+  # Init container contexts inherit the top-level securityContext when omitted.
+  # Set a map to replace it or null to omit it from the container.
+  # securityContext: null
+  # unenrollSecurityContext: null
   # Optional enrollment metadata. Omit these keys to preserve stored values.
   # Set to "" explicitly to clear stored values.
   # nodeGroup: ""
