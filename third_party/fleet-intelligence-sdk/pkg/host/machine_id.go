@@ -17,51 +17,36 @@ import (
 	"github.com/google/uuid"
 )
 
-// Fetches the UUIF of the machine host, using the "dmidecode".
-// Returns an empty string if the UUID is not found.
+var (
+	// dmidecodeLocate resolves the dmidecode binary; replaced in tests.
+	dmidecodeLocate = file.LocateExecutable
+	// dmidecodeExec runs dmidecode; replaced in tests to inspect arguments.
+	dmidecodeExec = exec.CommandContext
+)
+
+// GetDmidecodeUUID reads the SMBIOS/DMI system UUID.
 //
-// ref.
-// UUID=$(dmidecode -t 1 | grep -i UUID | awk '{print $2}')
+// It asks dmidecode for the single "system-uuid" string instead of dumping the
+// whole "-t system" block. That block also carries the system serial number
+// and product name, and dmidecode output can end up in an error message, so
+// requesting it would pull identifiers this package never reads.
 func GetDmidecodeUUID(ctx context.Context) (string, error) {
-	dmidecodePath, err := file.LocateExecutable("dmidecode")
+	dmidecodePath, err := dmidecodeLocate("dmidecode")
 	if err != nil {
 		return "", errors.New("dmidecode not found")
 	}
 
-	output, err := exec.CommandContext(ctx, dmidecodePath, "-t", "system").CombinedOutput()
-	combinedOutput := strings.TrimSpace(string(output))
+	output, err := dmidecodeExec(ctx, dmidecodePath, "-s", "system-uuid").CombinedOutput()
+	value := strings.TrimSpace(string(output))
 	if err != nil {
-		return "", fmt.Errorf("failed to read dmidecode for uuid: %w\n\noutput:\n%s", err, combinedOutput)
+		return "", fmt.Errorf("failed to read dmidecode system uuid: %w", err)
 	}
 
-	dmidecodeUUID, err := parseDmidecodeUUIDFromOutput(combinedOutput)
-	if err != nil {
+	if err := validateDmidecodeUUID(value); err != nil {
 		return "", err
 	}
 
-	return dmidecodeUUID, nil
-}
-
-func parseDmidecodeUUIDFromOutput(output string) (string, error) {
-	dmidecodeUUID := ""
-	for _, line := range strings.Split(output, "\n") {
-		u := extractUUID(line)
-		if u != "" {
-			dmidecodeUUID = u
-		}
-	}
-	if err := validateDmidecodeUUID(dmidecodeUUID); err != nil {
-		return "", err
-	}
-	return dmidecodeUUID, nil
-}
-
-func extractUUID(line string) string {
-	line = strings.TrimSpace(line)
-	if !strings.HasPrefix(line, "UUID: ") {
-		return ""
-	}
-	return strings.TrimSpace(strings.TrimPrefix(line, "UUID: "))
+	return value, nil
 }
 
 func validateDmidecodeUUID(id string) error {

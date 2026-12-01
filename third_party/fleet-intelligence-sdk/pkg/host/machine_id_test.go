@@ -4,32 +4,63 @@
 package host
 
 import (
-	"bufio"
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestScanUUIDFromDmidecode(t *testing.T) {
-	f, err := os.Open("testdata/dmidecode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = f.Close()
-	}()
+// GetDmidecodeUUID must ask dmidecode for the system UUID only. Requesting the
+// whole "-t system" block also pulls the system serial number and product name
+// into the process output, which can surface in error messages.
+func TestGetDmidecodeUUIDRequestsOnlySystemUUID(t *testing.T) {
+	const want = "4c4c4544-0053-5210-8038-c8c04f583034"
 
-	scanner := bufio.NewScanner(f)
-	uuid := ""
-	for scanner.Scan() {
-		uuid = extractUUID(scanner.Text())
-		if uuid != "" {
-			break
-		}
+	prevLocate, prevExec := dmidecodeLocate, dmidecodeExec
+	t.Cleanup(func() { dmidecodeLocate, dmidecodeExec = prevLocate, prevExec })
+
+	dmidecodeLocate = func(string) (string, error) { return "/usr/sbin/dmidecode", nil }
+
+	var gotArgs []string
+	dmidecodeExec = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		gotArgs = append([]string(nil), args...)
+		return exec.CommandContext(ctx, "printf", "%s\n", want)
 	}
-	if uuid != "4c4c4544-0053-5210-8038-c8c04f583034" {
-		t.Errorf("expected UUID to be 4c4c4544-0053-5210-8038-c8c04f583034, got %s", uuid)
+
+	got, err := GetDmidecodeUUID(context.Background())
+	if err != nil {
+		t.Fatalf("GetDmidecodeUUID() error = %v", err)
+	}
+	if got != want {
+		t.Errorf("GetDmidecodeUUID() = %q, want %q", got, want)
+	}
+	if len(gotArgs) != 2 || gotArgs[0] != "-s" || gotArgs[1] != "system-uuid" {
+		t.Errorf("dmidecode args = %q, want [\"-s\" \"system-uuid\"]", gotArgs)
+	}
+}
+
+// A failed dmidecode run must not echo its output: with the old "-t system"
+// invocation that output contained the system serial number and product name.
+func TestGetDmidecodeUUIDErrorOmitsCommandOutput(t *testing.T) {
+	const secret = "SECRET-SERIAL-NUMBER"
+
+	prevLocate, prevExec := dmidecodeLocate, dmidecodeExec
+	t.Cleanup(func() { dmidecodeLocate, dmidecodeExec = prevLocate, prevExec })
+
+	dmidecodeLocate = func(string) (string, error) { return "/usr/sbin/dmidecode", nil }
+	dmidecodeExec = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "sh", "-c", "echo 'Serial Number: "+secret+"'; exit 1")
+	}
+
+	_, err := GetDmidecodeUUID(context.Background())
+	if err == nil {
+		t.Fatal("GetDmidecodeUUID() error = nil, want failure")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error message leaks command output: %v", err)
 	}
 }
 
@@ -63,22 +94,6 @@ func TestValidateDmidecodeUUID(t *testing.T) {
 				t.Fatalf("validateDmidecodeUUID() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
-	}
-}
-
-func TestParseDmidecodeUUIDFromOutput(t *testing.T) {
-	output := `# dmidecode 3.5
-System Information
-	Manufacturer: Dell Inc.
-	UUID: 4c4c4544-0047-4210-8035-c8c04f583034
-`
-
-	id, err := parseDmidecodeUUIDFromOutput(output)
-	if err != nil {
-		t.Fatalf("parseDmidecodeUUIDFromOutput() error = %v", err)
-	}
-	if id != "4c4c4544-0047-4210-8035-c8c04f583034" {
-		t.Fatalf("parseDmidecodeUUIDFromOutput() = %q, want valid UUID", id)
 	}
 }
 
