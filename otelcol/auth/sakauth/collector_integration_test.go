@@ -157,6 +157,10 @@ receivers:
       http:
         endpoint: 127.0.0.1:%[3]d
 processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
   batch:
     timeout: 100ms
     send_batch_size: 1
@@ -174,11 +178,11 @@ service:
   pipelines:
     metrics:
       receivers: [otlp]
-      processors: [batch]
+      processors: [memory_limiter, batch]
       exporters: [otlp_http/backend]
     logs:
       receivers: [otlp]
-      processors: [batch]
+      processors: [memory_limiter, batch]
       exporters: [otlp_http/backend]
 `, backend.URL, healthPort, receiverPort, caPath)), 0o600))
 
