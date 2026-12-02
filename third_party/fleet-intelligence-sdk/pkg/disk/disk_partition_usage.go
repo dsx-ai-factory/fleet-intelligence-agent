@@ -17,7 +17,6 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/olekukonko/tablewriter"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shirou/gopsutil/v4/disk"
 
 	pkgfile "github.com/NVIDIA/fleet-intelligence-sdk/pkg/file"
@@ -76,7 +75,6 @@ func GetPartitions(ctx context.Context, opts ...OpOption) (Partitions, error) {
 			now := time.Now()
 			part.Usage, err = GetUsage(ctx, p.Mountpoint)
 			took := time.Since(now)
-			metricGetUsageSeconds.With(prometheus.Labels{"mount_point": p.Mountpoint}).Set(took.Seconds())
 			log.Logger.Debugw("get usage", "mountPoint", p.Mountpoint, "took", took)
 
 			if err != nil {
