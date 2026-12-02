@@ -18,12 +18,208 @@ package dcgm
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
 	dcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type partialResultTestReader struct {
+	values []DeviceFieldValues
+	err    error
+}
+
+type explicitPartialResultTestReader struct {
+	partialResultTestReader
+	partialCalled bool
+}
+
+func (r *partialResultTestReader) GetResult([]dcgm.Short) ([]DeviceFieldValues, error) {
+	return r.values, r.err
+}
+
+func (r *explicitPartialResultTestReader) GetPartialResult([]dcgm.Short) ([]DeviceFieldValues, error) {
+	r.partialCalled = true
+	return r.values, r.err
+}
+
+func newPartialResultTestCache(t *testing.T) (*FieldValueCache, *intervalCacheInstance) {
+	t.Helper()
+	instance := &intervalCacheInstance{
+		mockDCGMInstance: mockDCGMInstance{
+			dcgmExists: true,
+			devices:    []DeviceInfo{{ID: 1, UUID: "GPU-1"}, {ID: 2, UUID: "GPU-2"}},
+		},
+		fields: []dcgm.Short{100, 1200},
+	}
+	instance.read = func(id uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		return partialResultTestValues(fields, int64(id), 10), nil
+	}
+	cache := NewFieldValueCache(context.Background(), instance, 30*time.Second)
+	cache.fieldWatches = NewFieldWatches(instance.fields, 30*time.Second, CollectionIntervals{})
+	fakeWatches(cache.fieldWatches)
+	t.Cleanup(cache.Stop)
+	return cache, instance
+}
+
+func partialResultTestValues(fields []dcgm.Short, value, timestamp int64) []dcgm.FieldValue_v1 {
+	result := make([]dcgm.FieldValue_v1, 0, len(fields))
+	for _, field := range fields {
+		fieldTimestamp := timestamp
+		if field == 1200 {
+			// Extended native samples may legitimately repeat across cache polls.
+			fieldTimestamp = 10
+		}
+		sample := dcgm.FieldValue_v1{FieldID: field, FieldType: dcgm.DCGM_FT_INT64, Status: dcgm.DCGM_ST_OK, TS: fieldTimestamp}
+		binary.LittleEndian.PutUint64(sample.Value[:8], uint64(value))
+		result = append(result, sample)
+	}
+	return result
+}
+
+func TestFieldValueCachePartialResultPreservesSuccessfulDevicesAndErrors(t *testing.T) {
+	t.Parallel()
+	cache, instance := newPartialResultTestCache(t)
+	require.NoError(t, cache.Poll())
+	readErr := errors.New("device read failed")
+	instance.read = func(id uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		if id == 2 {
+			return nil, readErr
+		}
+		return partialResultTestValues(fields, 11, 20), nil
+	}
+	require.ErrorIs(t, cache.Poll(), readErr)
+	values, err := cache.GetPartialResult(instance.fields)
+	require.ErrorIs(t, err, readErr)
+	require.Len(t, values, 1)
+	require.Equal(t, uint(1), values[0].DeviceID)
+	require.Equal(t, "GPU-1", values[0].UUID)
+	require.Equal(t, int64(11), values[0].Values[0].Int64())
+	require.Equal(t, int64(20), values[0].Values[0].TS)
+	require.Equal(t, int64(10), values[0].Values[1].TS)
+	// Health/error consumers retain their existing all-or-nothing contract.
+	strict, strictErr := cache.GetResult(instance.fields)
+	require.Nil(t, strict)
+	require.Same(t, err, strictErr)
+	preserved, preservedErr := cache.GetResultPreservingFieldErrors(instance.fields)
+	require.Nil(t, preserved)
+	require.Same(t, err, preservedErr)
+	metricValues, metricErr := GetMetricFieldValues(cache, instance.fields)
+	require.Equal(t, values, metricValues)
+	require.Same(t, err, metricErr)
+
+	instance.read = func(uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) { return nil, readErr }
+	require.ErrorIs(t, cache.Poll(), readErr)
+	values, err = cache.GetPartialResult(instance.fields)
+	require.ErrorIs(t, err, readErr)
+	require.Empty(t, values, "all failed devices must omit the previous partial batch")
+
+	instance.read = func(id uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		return partialResultTestValues(fields, int64(id)+20, 30), nil
+	}
+	require.NoError(t, cache.Poll())
+	values, err = cache.GetPartialResult(instance.fields)
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+	for _, device := range values {
+		require.Equal(t, int64(device.DeviceID)+20, device.Values[0].Int64())
+		require.Equal(t, int64(30), device.Values[0].TS)
+		require.Equal(t, int64(10), device.Values[1].TS)
+	}
+	strict, err = cache.GetResult(instance.fields)
+	require.NoError(t, err)
+	require.Equal(t, values, strict)
+}
+
+func TestFieldValueCachePartialResultInvalidatedByResetAndStop(t *testing.T) {
+	t.Parallel()
+	cache, instance := newPartialResultTestCache(t)
+	require.NoError(t, cache.Poll())
+	cache.resetAfterReconnect()
+	values, err := cache.GetPartialResult(instance.fields)
+	require.NoError(t, err)
+	require.Empty(t, values)
+	require.NoError(t, cache.Poll())
+	values, err = cache.GetPartialResult(instance.fields)
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+	cache.Stop()
+	values, err = cache.GetPartialResult(instance.fields)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, values)
+}
+
+func TestFieldValueCachePartialResultInvalidatedBySetupFailure(t *testing.T) {
+	t.Parallel()
+	cache, instance := newPartialResultTestCache(t)
+	require.NoError(t, cache.Poll())
+	cache.fieldWatches.Reset()
+	create := cache.fieldWatches.create
+	setupErr := errors.New("field setup failed")
+	cache.fieldWatches.create = func(string, []dcgm.Short) (dcgm.FieldHandle, error) { return dcgm.FieldHandle{}, setupErr }
+	require.ErrorIs(t, cache.SetupFieldWatching(), setupErr)
+	values, err := cache.GetPartialResult(instance.fields)
+	require.ErrorIs(t, err, setupErr)
+	require.Empty(t, values, "setup failure cannot expose a prior successful poll")
+	strict, strictErr := cache.GetResult(instance.fields)
+	require.Nil(t, strict)
+	require.Same(t, err, strictErr)
+	cache.fieldWatches.create = create
+	require.NoError(t, cache.Poll())
+	values, err = cache.GetPartialResult(instance.fields)
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+}
+
+func TestFieldValueCachePartialResultInvalidatedWhileDCGMUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, unavailablePoll := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reader detects unavailability", true: "poll detects unavailability"}[unavailablePoll], func(t *testing.T) {
+			t.Parallel()
+			cache, instance := newPartialResultTestCache(t)
+			require.NoError(t, cache.Poll())
+			instance.dcgmExists = false
+			if unavailablePoll {
+				require.NoError(t, cache.Poll())
+			} else {
+				values, err := cache.GetPartialResult(instance.fields)
+				require.ErrorContains(t, err, "not available")
+				require.Empty(t, values)
+			}
+			instance.dcgmExists = true
+			values, err := cache.GetPartialResult(instance.fields)
+			require.NoError(t, err)
+			require.Empty(t, values, "availability alone must not revive the prior batch")
+			require.NoError(t, cache.Poll())
+			values, err = cache.GetPartialResult(instance.fields)
+			require.NoError(t, err)
+			require.Len(t, values, 2)
+		})
+	}
+}
+
+func TestGetMetricFieldValuesRequiresExplicitPartialReader(t *testing.T) {
+	t.Parallel()
+	readErr := errors.New("collection failed")
+	values := []DeviceFieldValues{{DeviceID: 1, UUID: "GPU-1"}}
+	reader := partialResultTestReader{values: values, err: readErr}
+	got, err := GetMetricFieldValues(&reader, nil)
+	require.Same(t, readErr, err)
+	require.Nil(t, got, "legacy readers must not accidentally expose values accompanying an error")
+	reader.err = nil
+	got, err = GetMetricFieldValues(&reader, nil)
+	require.NoError(t, err)
+	require.Equal(t, values, got)
+	reader.err = readErr
+	partial := &explicitPartialResultTestReader{partialResultTestReader: reader}
+	got, err = GetMetricFieldValues(partial, nil)
+	require.True(t, partial.partialCalled)
+	require.Equal(t, values, got)
+	require.Same(t, readErr, err)
+}
 
 // TestFieldValueCache_SetupFailureStoresError documents that setup errors
 // are stored in lastError and can be retrieved via GetResult().

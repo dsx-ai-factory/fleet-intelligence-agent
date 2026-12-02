@@ -26,6 +26,16 @@ import (
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 )
 
+// FieldValueReader supplies the latest requested fields to metric publishers.
+// FieldValueCache implements this interface with the centralized DCGM cache.
+type FieldValueReader interface {
+	GetResult(fields []dcgm.Short) ([]DeviceFieldValues, error)
+}
+
+type partialFieldValueReader interface {
+	GetPartialResult(fields []dcgm.Short) ([]DeviceFieldValues, error)
+}
+
 // FieldValueCache manages centralized DCGM field watching and caching.
 // Polls field values in the background and provides cached results to components.
 type FieldValueCache struct {
@@ -39,6 +49,9 @@ type FieldValueCache struct {
 	// lastError records setup or non-transient cached-read errors. A poll with
 	// no non-transient read error clears it, even if devices were skipped.
 	lastError error
+	// partialResultsValid identifies a published poll batch, rather than cached
+	// values left over after setup, availability, or session lifecycle failures.
+	partialResultsValid bool
 
 	// fieldWatches owns the DCGM sampling groups for registered fields.
 	// It is initialized after enabled components register their fields.
@@ -143,6 +156,7 @@ func (fc *FieldValueCache) setupLocked() error {
 	if err := fc.fieldWatches.Setup(fieldGroupName, fc.instance.GetGroupHandle()); err != nil {
 		fc.mu.Lock()
 		fc.lastError = err
+		fc.partialResultsValid = false
 		fc.mu.Unlock()
 		return err
 	}
@@ -173,6 +187,9 @@ func (fc *FieldValueCache) Start() error {
 // Failed cleanup is logged and can be retried by calling Stop again.
 func (fc *FieldValueCache) Stop() {
 	fc.cancel()
+	fc.mu.Lock()
+	fc.partialResultsValid = false
+	fc.mu.Unlock()
 
 	release := AcquireSession(fc.instance)
 	defer release()
@@ -197,6 +214,7 @@ func (fc *FieldValueCache) resetAfterReconnect() {
 	fc.values = make(map[uint]map[dcgm.Short]dcgm.FieldValue_v1)
 	fc.lastError = nil
 	fc.lastUpdate = time.Time{}
+	fc.partialResultsValid = false
 	fc.mu.Unlock()
 }
 
@@ -236,6 +254,9 @@ func (fc *FieldValueCache) Poll() error {
 	if !fc.instance.DCGMExists() {
 		// DCGM may become available after startup; keep polling until it is ready.
 		log.Logger.Debugw("DCGM not available yet, skipping field poll")
+		fc.mu.Lock()
+		fc.partialResultsValid = false
+		fc.mu.Unlock()
 		return nil
 	}
 
@@ -329,6 +350,7 @@ func (fc *FieldValueCache) Poll() error {
 	}
 	fc.lastUpdate = time.Now()
 	fc.lastError = pollErr
+	fc.partialResultsValid = true
 	fc.mu.Unlock()
 
 	log.Logger.Debugw("field values cached", "devices", len(devices), "fields", len(watchedFields))
@@ -366,6 +388,44 @@ func (fc *FieldValueCache) GetResult(fields []dcgm.Short) ([]DeviceFieldValues, 
 	return fc.getResult(fields, false)
 }
 
+// GetPartialResult returns the available requested fields from the latest poll,
+// together with that poll's error. Failed device reads contribute no fields;
+// successful devices remain usable even when another device's read failed.
+// Metric publishers must preserve the returned error when evaluating health.
+// Setup failures, stopped caches, and replaced or unavailable DCGM sessions do
+// not expose readings from the previous batch. Native sample timestamps and
+// watch intervals are preserved, including repeated extended-interval samples.
+func (fc *FieldValueCache) GetPartialResult(fields []dcgm.Short) ([]DeviceFieldValues, error) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if err := fc.ctx.Err(); err != nil {
+		fc.partialResultsValid = false
+		return nil, err
+	}
+	if fc.instance == nil || !fc.instance.DCGMExists() {
+		fc.partialResultsValid = false
+		return nil, fmt.Errorf("DCGM instance not available")
+	}
+	if !fc.partialResultsValid {
+		return nil, fc.lastError
+	}
+	return fc.resultLocked(fields, false), fc.lastError
+}
+
+// GetMetricFieldValues opts metric publishers into partial results when the
+// reader supports them. Other readers retain GetResult's all-or-nothing error
+// contract; only an explicit partial reader may return usable values and error.
+func GetMetricFieldValues(reader FieldValueReader, fields []dcgm.Short) ([]DeviceFieldValues, error) {
+	if partial, ok := reader.(partialFieldValueReader); ok {
+		return partial.GetPartialResult(fields)
+	}
+	values, err := reader.GetResult(fields)
+	if err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 // GetResultPreservingFieldErrors returns requested fields even when DCGM set a
 // non-success field status. GetResult normally removes sentinel payloads, and
 // failed fields commonly use those sentinels. Persistence-mode compatibility
@@ -390,6 +450,11 @@ func (fc *FieldValueCache) getResult(fields []dcgm.Short, preserveFieldErrors bo
 		return nil, fmt.Errorf("DCGM instance not available")
 	}
 
+	return fc.resultLocked(fields, preserveFieldErrors), nil
+}
+
+// resultLocked builds a detached result while the caller holds fc.mu.
+func (fc *FieldValueCache) resultLocked(fields []dcgm.Short, preserveFieldErrors bool) []DeviceFieldValues {
 	devices := fc.instance.GetDevices()
 	result := make([]DeviceFieldValues, 0, len(devices))
 
@@ -425,5 +490,5 @@ func (fc *FieldValueCache) getResult(fields []dcgm.Short, preserveFieldErrors bo
 		}
 	}
 
-	return result, nil
+	return result
 }

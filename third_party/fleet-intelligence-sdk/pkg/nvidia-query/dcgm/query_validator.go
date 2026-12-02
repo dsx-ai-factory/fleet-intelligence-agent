@@ -18,6 +18,7 @@ package dcgm
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -37,6 +38,27 @@ const (
 	SentinelNotSupported                 // GPU doesn't support (permanent)
 	SentinelNotPermissioned              // Hostengine lacks permissions (check hostengine)
 )
+
+// IsValidMetricFieldValue reports whether a current field reading can be
+// published as a numeric metric. Failed reads and missing/unsupported values
+// must not keep a previous metric sample alive.
+func IsValidMetricFieldValue(value dcgm.FieldValue_v1) bool {
+	if value.Status != dcgm.DCGM_ST_OK {
+		return false
+	}
+	if _, sentinel := CheckSentinelHelper(value); sentinel {
+		return false
+	}
+	switch value.FieldType {
+	case dcgm.DCGM_FT_INT64:
+		return true
+	case dcgm.DCGM_FT_DOUBLE:
+		v := value.Float64()
+		return !math.IsNaN(v) && !math.IsInf(v, 0)
+	default:
+		return false
+	}
+}
 
 // CheckSentinelHelper performs TYPE-AWARE sentinel checking
 // CRITICAL: Must check FieldType before attempting value conversion
