@@ -37,6 +37,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/NVIDIA/fleet-intelligence-sdk/components"
+	pkgdisk "github.com/NVIDIA/fleet-intelligence-sdk/pkg/disk"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/eventstore"
 	pkgfaultinjector "github.com/NVIDIA/fleet-intelligence-sdk/pkg/fault-injector"
 	pkghost "github.com/NVIDIA/fleet-intelligence-sdk/pkg/host"
@@ -606,6 +607,9 @@ func (s *Server) Stop() {
 				}
 			}
 		}
+		// Disk usage timings are shared with machine-info collection, so their
+		// lifecycle belongs to the runtime rather than an individual component.
+		pkgdisk.ResetUsageMetrics()
 
 		if s.gpudInstance != nil && s.gpudInstance.DCGMInstance != nil {
 			if err := s.gpudInstance.DCGMInstance.Shutdown(); err != nil {

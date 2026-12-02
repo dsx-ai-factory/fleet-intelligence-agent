@@ -28,6 +28,9 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	pkgdisk "github.com/NVIDIA/fleet-intelligence-sdk/pkg/disk"
+	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
+
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
 )
 
@@ -493,6 +496,35 @@ func TestServerStopCancelsBackgroundLoops(t *testing.T) {
 
 	assert.ErrorIs(t, loopCtx.Err(), context.Canceled)
 	assert.True(t, waitForWaitGroup(&s.loopWG, 100*time.Millisecond))
+}
+
+func TestServerStopRetiresSharedDiskUsageTimings(t *testing.T) {
+	defer pkgdisk.ResetUsageMetrics()
+	collect := func() {
+		t.Helper()
+		parts, err := pkgdisk.GetPartitions(context.Background(), pkgdisk.WithMountPoint(func(path string) bool { return path == "/" }))
+		require.NoError(t, err)
+		require.NotEmpty(t, parts)
+	}
+	hasTiming := func() bool {
+		t.Helper()
+		families, err := pkgmetrics.DefaultGatherer().Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() == "disk_get_usage_seconds" {
+				return true
+			}
+		}
+		return false
+	}
+	collect()
+	require.True(t, hasTiming())
+	s := &Server{}
+	s.Stop()
+	s.Stop()
+	require.False(t, hasTiming())
+	collect()
+	require.True(t, hasTiming(), "a later runtime can collect again")
 }
 
 // TestServerStopWithDatabases tests Stop with actual database connections.

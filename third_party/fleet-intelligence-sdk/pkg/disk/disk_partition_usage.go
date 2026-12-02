@@ -17,27 +17,57 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/olekukonko/tablewriter"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shirou/gopsutil/v4/disk"
 
 	pkgfile "github.com/NVIDIA/fleet-intelligence-sdk/pkg/file"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 )
 
+type partitionCollector struct {
+	list    func(context.Context, bool) ([]disk.PartitionStat, error)
+	stat    func(context.Context, string) (os.FileInfo, error)
+	usage   func(context.Context, string) (*Usage, error)
+	metrics *partitionUsageMetrics
+}
+
 func GetPartitions(ctx context.Context, opts ...OpOption) (Partitions, error) {
+	return (partitionCollector{
+		list:    disk.PartitionsWithContext,
+		stat:    pkgfile.StatWithTimeout,
+		usage:   GetUsage,
+		metrics: metricGetUsageSeconds,
+	}).getPartitions(ctx, opts...)
+}
+
+func (c partitionCollector) getPartitions(ctx context.Context, opts ...OpOption) (Partitions, error) {
 	op := &Op{}
 	if err := op.applyOpts(opts); err != nil {
 		return nil, err
 	}
-
-	partitions, err := disk.PartitionsWithContext(ctx, true)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	collectionID := c.metrics.beginCollection()
+	partitions, err := c.list(ctx, true)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		// An unsuccessful enumeration is not evidence that mounts disappeared.
+		// Other callers share the most recent successful full mount snapshot.
+		return nil, err
+	}
+	// Reconcile the full mount table, before caller-specific filesystem and mount
+	// filters. Local, NFS, and usage-skipping scans share these metrics.
+	c.metrics.updateMountPoints(ctx, collectionID, partitions)
 
 	ps := make([]Partition, 0, len(partitions))
 	deviceToPartitions := make(map[string]Partitions)
 	for _, p := range partitions {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !op.matchFuncFstype(p.Fstype) {
 			log.Logger.Debugw("skipping partition due to mismatch fstype", "fstype", p.Fstype, "device", p.Device, "mountPoint", p.Mountpoint)
 			continue
@@ -54,11 +84,15 @@ func GetPartitions(ctx context.Context, opts ...OpOption) (Partitions, error) {
 		}
 
 		timeoutCtx, cancel := context.WithTimeout(ctx, op.statTimeout)
-		_, err := pkgfile.StatWithTimeout(timeoutCtx, p.Mountpoint)
+		_, err := c.stat(timeoutCtx, p.Mountpoint)
 		cancel()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		part.Mounted = err == nil
 
 		if err != nil {
+			c.metrics.discard(ctx, collectionID, p.Mountpoint)
 			if os.IsNotExist(err) {
 				// e.g., deleted pod then "stat /var/lib/kubelet/pods/80017f21-3c73-48" will fail
 				log.Logger.Debugw("skipping partition because mount point does not exist", "error", err, "device", part.Device, "mountPoint", part.MountPoint)
@@ -74,9 +108,12 @@ func GetPartitions(ctx context.Context, opts ...OpOption) (Partitions, error) {
 
 		if part.Mounted && !op.skipUsage {
 			now := time.Now()
-			part.Usage, err = GetUsage(ctx, p.Mountpoint)
+			part.Usage, err = c.usage(ctx, p.Mountpoint)
 			took := time.Since(now)
-			metricGetUsageSeconds.With(prometheus.Labels{"mount_point": p.Mountpoint}).Set(took.Seconds())
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			c.metrics.observe(ctx, collectionID, p.Mountpoint, took)
 			log.Logger.Debugw("get usage", "mountPoint", p.Mountpoint, "took", took)
 
 			if err != nil {
