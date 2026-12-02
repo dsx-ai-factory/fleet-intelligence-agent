@@ -104,6 +104,33 @@ flowchart TD
   HEALTH --> EXPORT["Exporters (remote/file)"]
 ```
 
+### Sampled metric lifecycle
+
+CPU, memory, OS, disk capacity, Ethernet, InfiniBand, and DCGM metrics publish a
+complete snapshot after each component check. Only readings collected during
+that check appear in the snapshot. Removed resources and unavailable fields
+stop emitting samples; a partial check publishes the readings it obtained, and
+a check with no readings publishes an empty snapshot. Scrapes read the previous
+completed snapshot while a check is running, so they do not see partially
+updated metric sets. Stopping a component clears its snapshot and prevents an
+in-flight check from publishing after shutdown.
+
+DCGM metric publishers use available readings from the latest poll even when
+another GPU's read fails. Failed devices contribute no readings, and the error
+continues through the component's existing health or logging path. Consumers
+that require all-or-nothing cache results retain their existing behavior.
+
+Externally sampled counters preserve their source's absolute values and counter
+type. Cumulative event counters, such as XID error totals, retain their values
+when no new events occur. Workload mapping metrics are generated from the current
+mapping files on each scrape.
+
+Snapshot replacement happens when a component check finishes. While a check is
+running, its previous completed snapshot remains available. This does not impose
+an age limit on hung checks or on native DCGM samples cached between configured
+sampling intervals. Stored historical samples keep their original timestamps
+and remain available under the local retention policy.
+
 ## Dependency and failure behavior
 
 - If DCGM is unavailable, DCGM-backed GPU components degrade while non-DCGM components can continue.

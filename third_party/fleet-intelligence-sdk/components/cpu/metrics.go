@@ -36,11 +36,12 @@ var (
 		},
 		[]string{pkgmetrics.MetricComponentLabelKey},
 	).MustCurryWith(componentLabel)
+
+	metricSnapshot = pkgmetrics.NewSnapshotCollector(metricLoadAverage, metricUsedPercent)
 )
 
 func init() {
 	pkgmetrics.MustRegister(
-		metricLoadAverage,
-		metricUsedPercent,
+		metricSnapshot,
 	)
 }

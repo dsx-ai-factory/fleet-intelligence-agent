@@ -19,8 +19,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"math"
 	"os"
 	"os/exec"
@@ -29,13 +27,16 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/require"
+
 	apiv1 "github.com/NVIDIA/fleet-intelligence-sdk/api/v1"
 	"github.com/NVIDIA/fleet-intelligence-sdk/components"
 	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics/scraper"
 	nvidiadcgm "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm"
 	dcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
-	"github.com/stretchr/testify/require"
 )
 
 func TestNew(t *testing.T) {
@@ -366,11 +367,20 @@ func TestCloseDoesNotWaitForCachedRead(t *testing.T) {
 	require.NoError(t, err)
 	c := comp.(*component)
 	previous := &checkResult{ts: time.Unix(100, 0).UTC(), health: apiv1.HealthStateTypeDegraded, reason: "previous check failed", err: context.DeadlineExceeded}
-	c.lastCheckResult = previous
 	states := previous.HealthStates()
 	c.dcgmInstance = &mockDCGMInstance{dcgmExists: true, devices: []nvidiadcgm.DeviceInfo{{ID: 0}}}
 	c.fieldSetupComplete = true
 	c.watchedFields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metricSnapshot)
+	value := dcgm.FieldValue_v1{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldType: dcgm.DCGM_FT_DOUBLE}
+	binary.LittleEndian.PutUint64(value.Value[:], math.Float64bits(5))
+	c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		return []dcgm.FieldValue_v1{value}, nil
+	}
+	c.Check()
+	requirePublishedProfilingSample(t, registry, 5)
+	c.lastCheckResult = previous
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
@@ -384,6 +394,7 @@ func TestCloseDoesNotWaitForCachedRead(t *testing.T) {
 	checked := make(chan components.CheckResult, 1)
 	go func() { checked <- c.Check() }()
 	<-entered
+	requirePublishedProfilingSample(t, registry, 5)
 	closed := make(chan error, 1)
 	go func() { closed <- c.Close() }()
 	<-c.ctx.Done()
@@ -393,11 +404,14 @@ func TestCloseDoesNotWaitForCachedRead(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close waited for a blocked cached read")
 	}
+	require.Empty(t, gatherPublishedProfilingMetrics(t, registry), "Close must retire the previous snapshot before the read returns")
 	unblock()
 	require.Equal(t, states, (<-checked).HealthStates(), "an interrupted check must preserve the prior assessment")
+	require.Empty(t, gatherPublishedProfilingMetrics(t, registry), "a late read must not republish after Close")
 	require.NoError(t, c.Close())
 	require.Equal(t, states, c.Check().HealthStates())
 	require.Equal(t, states, c.LastHealthStates())
+	require.Empty(t, gatherPublishedProfilingMetrics(t, registry))
 }
 
 func TestStoppedBeforeFirstCheckReturnsInitializing(t *testing.T) {
@@ -491,22 +505,30 @@ func TestReconnectCanResetDuringCachedRead(t *testing.T) {
 	c.fieldSetupComplete = true
 	c.watchedFields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
 	previous := &checkResult{ts: time.Unix(100, 0), health: apiv1.HealthStateTypeHealthy, reason: "previous assessment"}
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metricSnapshot)
+	value := dcgm.FieldValue_v1{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldType: dcgm.DCGM_FT_DOUBLE}
+	binary.LittleEndian.PutUint64(value.Value[:], math.Float64bits(5))
+	c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		return []dcgm.FieldValue_v1{value}, nil
+	}
+	c.Check()
+	requirePublishedProfilingSample(t, registry, 5)
 	c.lastCheckResult = previous
-	gauge := metricDCGMFIProfSmActive.With(prometheus.Labels{"uuid": "lock-test", "gpu": "9876"})
-	gauge.Set(5)
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
 		close(entered)
 		<-release
-		value := dcgm.FieldValue_v1{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldType: dcgm.DCGM_FT_DOUBLE}
-		binary.LittleEndian.PutUint64(value.Value[:], math.Float64bits(99))
-		return []dcgm.FieldValue_v1{value}, nil
+		late := value
+		binary.LittleEndian.PutUint64(late.Value[:], math.Float64bits(99))
+		return []dcgm.FieldValue_v1{late}, nil
 	}
 	checked := make(chan components.CheckResult, 1)
 	go func() { checked <- c.Check() }()
 	<-entered
+	requirePublishedProfilingSample(t, registry, 5)
 	reset := make(chan struct{})
 	go func() { inst.gate.Lock(); inst.callback(); inst.gate.Unlock(); close(reset) }()
 	select {
@@ -515,20 +537,39 @@ func TestReconnectCanResetDuringCachedRead(t *testing.T) {
 		t.Fatal("reconnect waited for a blocked cached read")
 	}
 	require.False(t, c.fieldSetupComplete)
+	require.Empty(t, gatherPublishedProfilingMetrics(t, registry), "reconnect must retire the previous snapshot before the read returns")
 	unblock()
 	require.Same(t, previous, <-checked)
 	require.Same(t, previous, c.lastCheckResult)
-	raw := &dto.Metric{}
-	require.NoError(t, gauge.Write(raw))
-	require.Equal(t, float64(5), raw.GetGauge().GetValue(), "old-session values must not update gauges")
+	require.Empty(t, gatherPublishedProfilingMetrics(t, registry), "an old-session read must not republish after reconnect")
 	// A later check can publish from the new generation, even with reused IDs.
 	c.setupMu.Lock()
 	c.fieldSetupComplete = true
 	c.watchedFields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
 	c.setupMu.Unlock()
-	c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) { return nil, nil }
+	binary.LittleEndian.PutUint64(value.Value[:], math.Float64bits(7))
+	c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		return []dcgm.FieldValue_v1{value}, nil
+	}
 	require.Equal(t, apiv1.HealthStateTypeHealthy, c.Check().HealthStateType())
 	require.NotSame(t, previous, c.lastCheckResult)
+	requirePublishedProfilingSample(t, registry, 7)
+}
+
+func gatherPublishedProfilingMetrics(t *testing.T, registry *prometheus.Registry) []*dto.MetricFamily {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	return families
+}
+
+func requirePublishedProfilingSample(t *testing.T, registry *prometheus.Registry, want float64) {
+	t.Helper()
+	families := gatherPublishedProfilingMetrics(t, registry)
+	require.Len(t, families, 1)
+	require.Equal(t, "dcgm_fi_prof_sm_active", families[0].GetName())
+	require.Len(t, families[0].Metric, 1)
+	require.Equal(t, want, families[0].Metric[0].GetGauge().GetValue())
 }
 
 // Active-check fatal errors still request restart even if reconnect invalidated

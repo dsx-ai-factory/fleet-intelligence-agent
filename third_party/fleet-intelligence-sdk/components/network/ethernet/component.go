@@ -109,10 +109,14 @@ func (c *component) Events(ctx context.Context, since time.Time) (apiv1.Events, 
 func (c *component) Close() error {
 	log.Logger.Debugw("closing component")
 	c.cancel()
+	metricSnapshot.Clear()
 	return nil
 }
 
 func (c *component) Check() components.CheckResult {
+	finishMetrics := metricSnapshot.Begin(c.ctx)
+	defer finishMetrics()
+
 	log.Logger.Infow("checking ethernet interfaces")
 
 	cr := &checkResult{ts: time.Now().UTC()}
@@ -121,11 +125,6 @@ func (c *component) Check() components.CheckResult {
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
 	}()
-
-	// Reset all ethernet metrics at the beginning of each check.
-	// This avoids stale series without tracking/deleting per-interface metric labels,
-	// even if discovery fails.
-	resetEthernetMetrics()
 
 	ifaces, err := discoverPhysicalEthernetInterfaces()
 	if err != nil {

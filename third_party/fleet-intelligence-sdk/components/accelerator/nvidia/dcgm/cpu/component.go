@@ -120,6 +120,7 @@ func (c *component) resetAfterReconnect() {
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
 	c.resetGeneration++
+	metricSnapshot.Clear()
 	c.fieldWatches.Reset()
 	c.cpuGroupHandle = dcgm.GroupHandle{}
 	c.cpuEntities = nil
@@ -294,6 +295,7 @@ func (c *component) Close() error {
 	log.Logger.Debugw("closing component")
 
 	c.cancel()
+	metricSnapshot.Clear()
 	release := nvidiadcgm.AcquireSession(c.dcgmInstance)
 	defer release()
 	c.setupMu.Lock()
@@ -317,6 +319,9 @@ type cpuReadInputs struct {
 // and publishes results only for the current generation. Close and reconnect
 // never take checkMu.
 func (c *component) Check() components.CheckResult {
+	finishMetrics := metricSnapshot.Begin(c.ctx)
+	defer finishMetrics()
+
 	c.checkMu.Lock()
 	defer c.checkMu.Unlock()
 	cr := &checkResult{}
@@ -403,6 +408,9 @@ func (c *component) publishCheck(inputs cpuReadInputs, values [][]dcgm.FieldValu
 			cpuIDStr := fmt.Sprintf("cpu-%d", cpuID)
 			for _, fieldValue := range values[i] {
 				if isSentinel := nvidiadcgm.CheckSentinel(fieldValue, "cpuID", cpuID); isSentinel {
+					continue
+				}
+				if !nvidiadcgm.IsValidMetricFieldValue(fieldValue) {
 					continue
 				}
 

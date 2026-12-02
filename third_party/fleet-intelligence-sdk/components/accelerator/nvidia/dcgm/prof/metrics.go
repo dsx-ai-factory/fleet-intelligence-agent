@@ -209,23 +209,25 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricSnapshot = pkgmetrics.NewSnapshotCollector(
+	metricDCGMFIProfGrEngineActive,
+	metricDCGMFIProfSmActive,
+	metricDCGMFIProfSmOccupancy,
+	metricDCGMFIProfPipeTensorActive,
+	metricDCGMFIProfPipeTensorImmaActive,
+	metricDCGMFIProfPipeTensorHmmaActive,
+	metricDCGMFIProfPipeTensorDfmaActive,
+	metricDCGMFIProfPipeIntActive,
+	metricDCGMFIProfDramActive,
+	metricDCGMFIProfPipeFp64Active,
+	metricDCGMFIProfPipeFp32Active,
+	metricDCGMFIProfPipeFp16Active,
+	metricDCGMFIProfPcieTxBytes,
+	metricDCGMFIProfPcieRxBytes,
+	metricDCGMFIProfNvlinkTxBytes,
+	metricDCGMFIProfNvlinkRxBytes,
+)
+
 func init() {
-	pkgmetrics.MustRegister(
-		metricDCGMFIProfGrEngineActive,
-		metricDCGMFIProfSmActive,
-		metricDCGMFIProfSmOccupancy,
-		metricDCGMFIProfPipeTensorActive,
-		metricDCGMFIProfPipeTensorImmaActive,
-		metricDCGMFIProfPipeTensorHmmaActive,
-		metricDCGMFIProfPipeTensorDfmaActive,
-		metricDCGMFIProfPipeIntActive,
-		metricDCGMFIProfDramActive,
-		metricDCGMFIProfPipeFp64Active,
-		metricDCGMFIProfPipeFp32Active,
-		metricDCGMFIProfPipeFp16Active,
-		metricDCGMFIProfPcieTxBytes,
-		metricDCGMFIProfPcieRxBytes,
-		metricDCGMFIProfNvlinkTxBytes,
-		metricDCGMFIProfNvlinkRxBytes,
-	)
+	pkgmetrics.MustRegister(metricSnapshot)
 }

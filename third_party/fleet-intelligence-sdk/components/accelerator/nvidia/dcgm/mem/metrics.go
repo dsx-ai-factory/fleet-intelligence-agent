@@ -231,28 +231,30 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricSnapshot = pkgmetrics.NewSnapshotCollector(
+	metricDCGMFIDevFBFree,
+	metricDCGMFIDevFBUsed,
+	metricDCGMFIDevFBTotal,
+	metricDCGMFIDevFBUsedPercent,
+	metricDCGMFIDevUncorrectableRemappedRows,
+	metricDCGMFIDevCorrectableRemappedRows,
+	metricDCGMFIDevRowRemapFailure,
+	metricDCGMFIDevRowRemapPending,
+	metricDCGMFIDevECCSBEVolTotal,
+	metricDCGMFIDevECCDBEVolTotal,
+	metricDCGMFIDevECCSBEAggTotal,
+	metricDCGMFIDevECCDBAggTotal,
+	metricDCGMFIDevECCSBEVolDev,
+	metricDCGMFIDevECCDBEVolDev,
+	metricDCGMFIDevECCSBEAggDev,
+	metricDCGMFIDevECCDBEAggDev,
+	metricDCGMFIDevBanksRemapRowsAvailHigh,
+	metricDCGMFIDevBanksRemapRowsAvailLow,
+	metricDCGMFIDevBanksRemapRowsAvailMax,
+	metricDCGMFIDevBanksRemapRowsAvailNone,
+	metricDCGMFIDevBanksRemapRowsAvailPartial,
+)
+
 func init() {
-	pkgmetrics.MustRegister(
-		metricDCGMFIDevFBFree,
-		metricDCGMFIDevFBUsed,
-		metricDCGMFIDevFBTotal,
-		metricDCGMFIDevFBUsedPercent,
-		metricDCGMFIDevUncorrectableRemappedRows,
-		metricDCGMFIDevCorrectableRemappedRows,
-		metricDCGMFIDevRowRemapFailure,
-		metricDCGMFIDevRowRemapPending,
-		metricDCGMFIDevECCSBEVolTotal,
-		metricDCGMFIDevECCDBEVolTotal,
-		metricDCGMFIDevECCSBEAggTotal,
-		metricDCGMFIDevECCDBAggTotal,
-		metricDCGMFIDevECCSBEVolDev,
-		metricDCGMFIDevECCDBEVolDev,
-		metricDCGMFIDevECCSBEAggDev,
-		metricDCGMFIDevECCDBEAggDev,
-		metricDCGMFIDevBanksRemapRowsAvailHigh,
-		metricDCGMFIDevBanksRemapRowsAvailLow,
-		metricDCGMFIDevBanksRemapRowsAvailMax,
-		metricDCGMFIDevBanksRemapRowsAvailNone,
-		metricDCGMFIDevBanksRemapRowsAvailPartial,
-	)
+	pkgmetrics.MustRegister(metricSnapshot)
 }

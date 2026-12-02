@@ -52,7 +52,7 @@ type component struct {
 	healthCheckInterval time.Duration
 	dcgmInstance        nvidiadcgm.Instance
 	dcgmHealthCache     *nvidiadcgm.HealthCache
-	dcgmFieldValueCache *nvidiadcgm.FieldValueCache
+	dcgmFieldValueCache nvidiadcgm.FieldValueReader
 
 	eventBucket eventstore.Bucket
 
@@ -74,7 +74,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		healthCheckInterval: healthCheckInterval,
 		dcgmInstance:        gpudInstance.DCGMInstance,
 		dcgmHealthCache:     gpudInstance.DCGMHealthCache,
-		dcgmFieldValueCache: gpudInstance.DCGMFieldValueCache,
+	}
+	if gpudInstance.DCGMFieldValueCache != nil {
+		c.dcgmFieldValueCache = gpudInstance.DCGMFieldValueCache
 	}
 
 	// Register this component's health watch system with DCGM
@@ -167,6 +169,7 @@ func (c *component) Events(ctx context.Context, since time.Time) (apiv1.Events, 
 func (c *component) Close() error {
 	log.Logger.Debugw("closing component")
 	c.cancel()
+	metricSnapshot.Clear()
 	if c.eventBucket != nil {
 		c.eventBucket.Close()
 	}
@@ -174,6 +177,9 @@ func (c *component) Close() error {
 }
 
 func (c *component) Check() components.CheckResult {
+	finishMetrics := metricSnapshot.Begin(c.ctx)
+	defer finishMetrics()
+
 	log.Logger.Infow("checking nvidia gpu InfoROM metrics via DCGM")
 
 	c.lastMu.RLock()
@@ -230,20 +236,22 @@ func (c *component) Check() components.CheckResult {
 
 	// Map DCGM health result to GPUd health state
 	if c.dcgmFieldValueCache != nil {
-		deviceValues, fieldErr := c.dcgmFieldValueCache.GetResult(inforomFields)
-		if fieldErr != nil {
-			log.Logger.Warnw("failed to get DCGM inforom fields", "error", fieldErr)
-		} else {
-			for _, deviceData := range deviceValues {
-				for _, fieldValue := range deviceData.Values {
-					if fieldValue.FieldID == dcgm.DCGM_FI_DEV_INFOROM_CONFIG_VALID {
-						metricDCGMFIDevInforomConfigValid.With(prometheus.Labels{
-							"uuid": deviceData.UUID,
-							"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
-						}).Set(float64(fieldValue.Int64()))
-					}
+		deviceValues, fieldErr := nvidiadcgm.GetMetricFieldValues(c.dcgmFieldValueCache, inforomFields)
+		for _, deviceData := range deviceValues {
+			for _, fieldValue := range deviceData.Values {
+				if !nvidiadcgm.IsValidMetricFieldValue(fieldValue) {
+					continue
+				}
+				if fieldValue.FieldID == dcgm.DCGM_FI_DEV_INFOROM_CONFIG_VALID {
+					metricDCGMFIDevInforomConfigValid.With(prometheus.Labels{
+						"uuid": deviceData.UUID,
+						"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
+					}).Set(float64(fieldValue.Int64()))
 				}
 			}
+		}
+		if fieldErr != nil {
+			log.Logger.Warnw("failed to get DCGM inforom fields", "error", fieldErr)
 		}
 	}
 

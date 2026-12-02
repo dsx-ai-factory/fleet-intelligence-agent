@@ -65,14 +65,14 @@ var (
 		},
 		[]string{pkgmetrics.MetricComponentLabelKey},
 	).MustCurryWith(componentLabel)
+
+	metricSnapshot = pkgmetrics.NewSnapshotCollector(
+		metricTotalBytes, metricAvailableBytes, metricUsedBytes, metricUsedPercent, metricFreeBytes,
+	)
 )
 
 func init() {
 	pkgmetrics.MustRegister(
-		metricTotalBytes,
-		metricAvailableBytes,
-		metricUsedBytes,
-		metricUsedPercent,
-		metricFreeBytes,
+		metricSnapshot,
 	)
 }

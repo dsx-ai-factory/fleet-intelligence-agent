@@ -44,8 +44,10 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricSnapshot = pkgmetrics.NewSnapshotCollector(
+	metricDCGMFIDevPCIeReplayCounter,
+)
+
 func init() {
-	pkgmetrics.MustRegister(
-		metricDCGMFIDevPCIeReplayCounter,
-	)
+	pkgmetrics.MustRegister(metricSnapshot)
 }

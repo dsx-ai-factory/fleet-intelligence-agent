@@ -45,12 +45,12 @@ var (
 		},
 		[]string{pkgmetrics.MetricComponentLabelKey, "mount_point"}, // label is the mount point
 	).MustCurryWith(componentLabel)
+
+	metricSnapshot = pkgmetrics.NewSnapshotCollector(metricTotalBytes, metricFreeBytes, metricUsedBytes)
 )
 
 func init() {
 	pkgmetrics.MustRegister(
-		metricTotalBytes,
-		metricFreeBytes,
-		metricUsedBytes,
+		metricSnapshot,
 	)
 }

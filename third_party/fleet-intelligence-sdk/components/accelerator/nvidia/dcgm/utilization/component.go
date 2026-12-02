@@ -48,7 +48,7 @@ type component struct {
 
 	dcgmInstance        nvidiadcgm.Instance
 	dcgmHealthCache     *nvidiadcgm.HealthCache
-	dcgmFieldValueCache *nvidiadcgm.FieldValueCache
+	dcgmFieldValueCache nvidiadcgm.FieldValueReader
 
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
@@ -69,7 +69,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		healthCheckInterval: healthCheckInterval,
 		dcgmInstance:        gpudInstance.DCGMInstance,
 		dcgmHealthCache:     gpudInstance.DCGMHealthCache,
-		dcgmFieldValueCache: gpudInstance.DCGMFieldValueCache,
+	}
+	if gpudInstance.DCGMFieldValueCache != nil {
+		c.dcgmFieldValueCache = gpudInstance.DCGMFieldValueCache
 	}
 
 	// Register utilization fields with DCGM instance for centralized watching
@@ -147,10 +149,14 @@ func (c *component) Close() error {
 	// Field watching is managed by centralized FieldValueCache, no cleanup needed here
 
 	c.cancel()
+	metricSnapshot.Clear()
 	return nil
 }
 
 func (c *component) Check() components.CheckResult {
+	finishMetrics := metricSnapshot.Begin(c.ctx)
+	defer finishMetrics()
+
 	log.Logger.Infow("checking nvidia gpu utilization via DCGM")
 
 	cr := &checkResult{
@@ -174,7 +180,27 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	// Query and export DCGM utilization field values for all devices
-	deviceValues, err := c.dcgmFieldValueCache.GetResult(utilizationFields)
+	deviceValues, err := nvidiadcgm.GetMetricFieldValues(c.dcgmFieldValueCache, utilizationFields)
+	for _, deviceData := range deviceValues {
+		for _, fieldValue := range deviceData.Values {
+			if !nvidiadcgm.IsValidMetricFieldValue(fieldValue) {
+				continue
+			}
+			// Use valid value
+			switch fieldValue.FieldID {
+			case dcgm.DCGM_FI_DEV_GPU_UTIL:
+				metricDCGMFIDevGPUUtil.With(prometheus.Labels{
+					"uuid": deviceData.UUID,
+					"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
+				}).Set(float64(fieldValue.Int64()))
+			case dcgm.DCGM_FI_DEV_MEM_COPY_UTIL:
+				metricDCGMFIDevMemCopyUtil.With(prometheus.Labels{
+					"uuid": deviceData.UUID,
+					"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
+				}).Set(float64(fieldValue.Int64()))
+			}
+		}
+	}
 	if err != nil {
 		if nvidiadcgm.IsUnhealthyAPIError(err) {
 			cr.health = apiv1.HealthStateTypeUnhealthy
@@ -186,24 +212,6 @@ func (c *component) Check() components.CheckResult {
 		}
 		cr.err = err
 		return cr
-	} else {
-		for _, deviceData := range deviceValues {
-			for _, fieldValue := range deviceData.Values {
-				// Use valid value
-				switch fieldValue.FieldID {
-				case dcgm.DCGM_FI_DEV_GPU_UTIL:
-					metricDCGMFIDevGPUUtil.With(prometheus.Labels{
-						"uuid": deviceData.UUID,
-						"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
-					}).Set(float64(fieldValue.Int64()))
-				case dcgm.DCGM_FI_DEV_MEM_COPY_UTIL:
-					metricDCGMFIDevMemCopyUtil.With(prometheus.Labels{
-						"uuid": deviceData.UUID,
-						"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
-					}).Set(float64(fieldValue.Int64()))
-				}
-			}
-		}
 	}
 
 	// Utilization metrics are informational only - always return healthy

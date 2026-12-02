@@ -123,10 +123,8 @@ var (
 		},
 		[]string{pkgmetrics.MetricComponentLabelKey},
 	).MustCurryWith(componentLabel)
-)
 
-func init() {
-	pkgmetrics.MustRegister(
+	metricSnapshot = pkgmetrics.NewSnapshotCollector(
 		metricGoroutines,
 		metricAllocatedFileHandles,
 		metricRunningPIDs,
@@ -139,4 +137,8 @@ func init() {
 		metricThresholdAllocatedFileHandlesPercent,
 		metricZombieProcesses,
 	)
+)
+
+func init() {
+	pkgmetrics.MustRegister(metricSnapshot)
 }

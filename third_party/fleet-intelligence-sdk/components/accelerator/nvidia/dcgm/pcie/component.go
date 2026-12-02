@@ -52,7 +52,7 @@ type component struct {
 	healthCheckInterval time.Duration
 	dcgmInstance        nvidiadcgm.Instance
 	dcgmHealthCache     *nvidiadcgm.HealthCache
-	dcgmFieldValueCache *nvidiadcgm.FieldValueCache
+	dcgmFieldValueCache nvidiadcgm.FieldValueReader
 
 	eventBucket eventstore.Bucket
 
@@ -74,7 +74,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		healthCheckInterval: healthCheckInterval,
 		dcgmInstance:        gpudInstance.DCGMInstance,
 		dcgmHealthCache:     gpudInstance.DCGMHealthCache,
-		dcgmFieldValueCache: gpudInstance.DCGMFieldValueCache,
+	}
+	if gpudInstance.DCGMFieldValueCache != nil {
+		c.dcgmFieldValueCache = gpudInstance.DCGMFieldValueCache
 	}
 
 	// Only initialize if DCGM is available
@@ -174,6 +176,7 @@ func (c *component) Close() error {
 	// Field watching is managed by centralized FieldValueCache, no cleanup needed here
 
 	c.cancel()
+	metricSnapshot.Clear()
 	if c.eventBucket != nil {
 		c.eventBucket.Close()
 	}
@@ -181,6 +184,9 @@ func (c *component) Close() error {
 }
 
 func (c *component) Check() components.CheckResult {
+	finishMetrics := metricSnapshot.Begin(c.ctx)
+	defer finishMetrics()
+
 	log.Logger.Infow("checking nvidia gpu PCIe metrics via DCGM")
 
 	c.lastMu.RLock()
@@ -236,7 +242,22 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	// Query and export DCGM PCIe field values for all devices
-	deviceValues, err := c.dcgmFieldValueCache.GetResult(pcieFields)
+	deviceValues, err := nvidiadcgm.GetMetricFieldValues(c.dcgmFieldValueCache, pcieFields)
+	for _, deviceData := range deviceValues {
+		for _, fieldValue := range deviceData.Values {
+			if !nvidiadcgm.IsValidMetricFieldValue(fieldValue) {
+				continue
+			}
+			// Use valid value
+			switch fieldValue.FieldID {
+			case dcgm.DCGM_FI_DEV_PCIE_REPLAY_COUNTER:
+				metricDCGMFIDevPCIeReplayCounter.With(prometheus.Labels{
+					"uuid": deviceData.UUID,
+					"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
+				}).Set(float64(fieldValue.Int64()))
+			}
+		}
+	}
 	if err != nil {
 		if nvidiadcgm.IsUnhealthyAPIError(err) {
 			cr.health = apiv1.HealthStateTypeUnhealthy
@@ -248,19 +269,6 @@ func (c *component) Check() components.CheckResult {
 		}
 		cr.err = err
 		return cr
-	} else {
-		for _, deviceData := range deviceValues {
-			for _, fieldValue := range deviceData.Values {
-				// Use valid value
-				switch fieldValue.FieldID {
-				case dcgm.DCGM_FI_DEV_PCIE_REPLAY_COUNTER:
-					metricDCGMFIDevPCIeReplayCounter.With(prometheus.Labels{
-						"uuid": deviceData.UUID,
-						"gpu":  fmt.Sprintf("%d", deviceData.DeviceID),
-					}).Set(float64(fieldValue.Int64()))
-				}
-			}
-		}
 	}
 
 	// Map DCGM health result to GPUd health state

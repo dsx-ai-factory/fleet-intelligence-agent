@@ -165,26 +165,28 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricSnapshot = pkgmetrics.NewSnapshotCollector(
+	metricDCGMFIDevNvlinkBandwidthTotal,
+	metricDCGMFIDevNvlinkErrorDLCrc,
+	metricDCGMFIDevNvlinkErrorDLRecovery,
+	metricDCGMFIDevNvlinkErrorDLReplay,
+	metricDCGMFIDevNvlinkCountLinkRecoverySuccessfulEvents,
+	metricDCGMFIDevNvlinkCountLinkRecoveryFailedEvents,
+	metricDCGMFIDevFabricManagerStatus,
+	metricDCGMFIDevC2CLinkErrorReplay,
+	metricDCGMFIDevNvlinkCountRxGeneralErrors,
+	metricDCGMFIDevNvlinkCountRxErrors,
+	metricDCGMFIDevNvlinkCountRxMalformedPacketErrors,
+	metricDCGMFIDevNvlinkCountRxRemoteErrors,
+	metricDCGMFIDevNvlinkCountRxSymbolErrors,
+	metricDCGMFIDevNvlinkCountRxBufferOverrunErrors,
+	metricDCGMFIDevNvlinkCountLocalLinkIntegrityErrors,
+	metricDCGMFIDevNvlinkCountEffectiveErrors,
+	metricDCGMFIDevNvlinkCountEffectiveBERFloat,
+	metricDCGMFIDevNvlinkCountSymbolBERFloat,
+	metricDCGMFIDevNvlinkCountTxDiscards,
+)
+
 func init() {
-	pkgmetrics.MustRegister(
-		metricDCGMFIDevNvlinkBandwidthTotal,
-		metricDCGMFIDevNvlinkErrorDLCrc,
-		metricDCGMFIDevNvlinkErrorDLRecovery,
-		metricDCGMFIDevNvlinkErrorDLReplay,
-		metricDCGMFIDevNvlinkCountLinkRecoverySuccessfulEvents,
-		metricDCGMFIDevNvlinkCountLinkRecoveryFailedEvents,
-		metricDCGMFIDevFabricManagerStatus,
-		metricDCGMFIDevC2CLinkErrorReplay,
-		metricDCGMFIDevNvlinkCountRxGeneralErrors,
-		metricDCGMFIDevNvlinkCountRxErrors,
-		metricDCGMFIDevNvlinkCountRxMalformedPacketErrors,
-		metricDCGMFIDevNvlinkCountRxRemoteErrors,
-		metricDCGMFIDevNvlinkCountRxSymbolErrors,
-		metricDCGMFIDevNvlinkCountRxBufferOverrunErrors,
-		metricDCGMFIDevNvlinkCountLocalLinkIntegrityErrors,
-		metricDCGMFIDevNvlinkCountEffectiveErrors,
-		metricDCGMFIDevNvlinkCountEffectiveBERFloat,
-		metricDCGMFIDevNvlinkCountSymbolBERFloat,
-		metricDCGMFIDevNvlinkCountTxDiscards,
-	)
+	pkgmetrics.MustRegister(metricSnapshot)
 }

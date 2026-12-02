@@ -277,6 +277,7 @@ func (c *component) Close() error {
 	log.Logger.Debugw("closing component")
 
 	c.cancel()
+	metricSnapshot.Clear()
 
 	if c.kmsgSyncer != nil {
 		c.kmsgSyncer.Close()
@@ -289,6 +290,9 @@ func (c *component) Close() error {
 }
 
 func (c *component) Check() components.CheckResult {
+	finishMetrics := metricSnapshot.Begin(c.ctx)
+	defer finishMetrics()
+
 	log.Logger.Infow("checking disk")
 
 	cr := &checkResult{

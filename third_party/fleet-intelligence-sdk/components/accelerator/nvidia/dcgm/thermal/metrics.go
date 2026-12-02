@@ -78,12 +78,14 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricSnapshot = pkgmetrics.NewSnapshotCollector(
+	metricDCGMFIDevGPUTemp,
+	metricDCGMFIDevMemoryTemp,
+	metricDCGMFIDevSlowdownTemp,
+	metricDCGMFIDevThermalViolation,
+	metricDCGMFIDevGPUTempLimit,
+)
+
 func init() {
-	pkgmetrics.MustRegister(
-		metricDCGMFIDevGPUTemp,
-		metricDCGMFIDevMemoryTemp,
-		metricDCGMFIDevSlowdownTemp,
-		metricDCGMFIDevThermalViolation,
-		metricDCGMFIDevGPUTempLimit,
-	)
+	pkgmetrics.MustRegister(metricSnapshot)
 }

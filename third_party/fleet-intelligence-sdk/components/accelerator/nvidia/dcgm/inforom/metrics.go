@@ -40,6 +40,8 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricSnapshot = pkgmetrics.NewSnapshotCollector(metricDCGMFIDevInforomConfigValid)
+
 func init() {
-	pkgmetrics.MustRegister(metricDCGMFIDevInforomConfigValid)
+	pkgmetrics.MustRegister(metricSnapshot)
 }

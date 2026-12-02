@@ -105,10 +105,8 @@ var (
 		},
 		[]string{pkgmetrics.MetricComponentLabelKey, "interface"},
 	).MustCurryWith(componentLabel)
-)
 
-func init() {
-	pkgmetrics.MustRegister(
+	metricSnapshot = pkgmetrics.NewSnapshotCollector(
 		metricRxBytes,
 		metricRxPackets,
 		metricRxErrors,
@@ -119,10 +117,14 @@ func init() {
 		metricTxDropped,
 		metricLinkUp,
 	)
+)
+
+func init() {
+	pkgmetrics.MustRegister(metricSnapshot)
 }
 
-// resetEthernetMetrics clears all per-interface series for ethernet metrics.
-// We call this once per check so we don't need to track/dispose stale per-interface series.
+// resetEthernetMetrics clears staging series for tests that exercise individual
+// readers. Normal checks reset staging through metricSnapshot.Begin.
 func resetEthernetMetrics() {
 	metricRxBytes.Reset()
 	metricRxPackets.Reset()

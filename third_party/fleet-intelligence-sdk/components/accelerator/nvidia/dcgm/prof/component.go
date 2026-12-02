@@ -117,6 +117,7 @@ func (c *component) resetAfterReconnect() {
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
 	c.resetGeneration++
+	metricSnapshot.Clear()
 	if c.fieldWatches != nil {
 		c.fieldWatches.Reset()
 	}
@@ -265,6 +266,7 @@ func (c *component) cleanupFieldGroupLocked() error {
 func (c *component) Close() error {
 	log.Logger.Debugw("closing profiling component")
 	c.cancel()
+	metricSnapshot.Clear()
 	return c.cleanup()
 }
 
@@ -279,6 +281,9 @@ type profilingReadInputs struct {
 // Check separates setup, cached reads, and publication. Lifecycle locks belong
 // to the phase methods and are never held during periodic cached-value reads.
 func (c *component) Check() components.CheckResult {
+	finishMetrics := metricSnapshot.Begin(c.ctx)
+	defer finishMetrics()
+
 	c.checkMu.Lock()
 	defer c.checkMu.Unlock()
 	cr := &checkResult{}
@@ -402,6 +407,9 @@ func (c *component) publishCheck(inputs profilingReadInputs, values [][]dcgm.Fie
 					"deviceID", device.ID,
 					"uuid", device.UUID,
 				); isSentinel {
+					continue
+				}
+				if !nvidiadcgm.IsValidMetricFieldValue(val) {
 					continue
 				}
 

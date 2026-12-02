@@ -25,10 +25,11 @@ var (
 		},
 		[]string{pkgmetrics.MetricComponentLabelKey, "device_port"}, // label is device name + "_" + port name (e.g., "mlx5_0_1")
 	).MustCurryWith(componentLabel)
+	metricSnapshot = pkgmetrics.NewSnapshotCollector(metricIbLinkedDowned)
 )
 
 func init() {
 	pkgmetrics.MustRegister(
-		metricIbLinkedDowned,
+		metricSnapshot,
 	)
 }
