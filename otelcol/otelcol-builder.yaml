@@ -32,3 +32,8 @@ exporters:
 providers:
   - gomod: go.opentelemetry.io/collector/confmap/provider/envprovider v1.62.0
   - gomod: go.opentelemetry.io/collector/confmap/provider/fileprovider v1.62.0
+
+# Pin the zstd fix for GO-2026-6865 in the generated collector module.
+# golang.org/x/net is selected through the local sakauth module.
+replaces:
+  - github.com/klauspost/compress => github.com/klauspost/compress v1.20.2
