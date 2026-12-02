@@ -30,7 +30,6 @@ import (
 	nvidiainfiniband "github.com/NVIDIA/fleet-intelligence-sdk/components/accelerator/nvidia/infiniband"
 	infinibandclass "github.com/NVIDIA/fleet-intelligence-sdk/components/accelerator/nvidia/infiniband/class"
 	nvidiacommon "github.com/NVIDIA/fleet-intelligence-sdk/pkg/config/common"
-	pkgdisk "github.com/NVIDIA/fleet-intelligence-sdk/pkg/disk"
 	pkghost "github.com/NVIDIA/fleet-intelligence-sdk/pkg/host"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 	nvidiadcgm "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm"
@@ -132,7 +131,6 @@ func Scan(ctx context.Context, opts ...Option) error {
 				log.Logger.Warnw("failed to close scan component", "component", component.Name(), "error", err)
 			}
 		}
-		pkgdisk.ResetUsageMetrics()
 		if err := dcgmInstance.Shutdown(); err != nil {
 			log.Logger.Warnw("DCGM shutdown failed", "error", err)
 		}

@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
+	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics/scraper"
 )
 
 func TestGetPartitions(t *testing.T) {
@@ -23,6 +26,31 @@ func TestGetPartitions(t *testing.T) {
 		t.Fatalf("failed to get partitions: %v", err)
 	}
 	partitions.RenderTable(os.Stdout)
+}
+
+func TestGetPartitionsDoesNotExportUsageTiming(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	partitions, err := GetPartitions(ctx, WithMountPoint(func(path string) bool { return path == "/" }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(partitions) != 1 || !partitions[0].Mounted || partitions[0].Usage == nil || partitions[0].Usage.TotalBytes == 0 {
+		t.Fatalf("expected root partition capacity after collection, got %+v", partitions)
+	}
+	promScraper, err := scraper.NewPrometheusScraper(pkgmetrics.DefaultGatherer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err := promScraper.Scrape(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range samples {
+		if sample.Name == "disk_get_usage_seconds" {
+			t.Fatal("disk usage collection exported the removed timing metric")
+		}
+	}
 }
 
 func TestPartitions_TotalBytes(t *testing.T) {
