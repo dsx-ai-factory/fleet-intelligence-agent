@@ -24,6 +24,7 @@ Common values (defaults from `values.yaml`):
 | `podLabels` | `{}` | Agent pod labels. |
 | `podAnnotations` | `{}` | Agent pod annotations. |
 | `daemonset.annotations` | `{}` | DaemonSet annotations. |
+| `daemonset.updateStrategy` | `{}` | DaemonSet update strategy. Empty uses the Kubernetes default (`RollingUpdate`, `maxUnavailable: 1`). |
 | `hostPID` | `true` | Use host PID namespace. |
 | `runtimeClassName` | `nvidia` | RuntimeClass for NVIDIA runtime. |
 | `podSecurityContext` | `{}` | Optional DaemonSet pod security context. |
