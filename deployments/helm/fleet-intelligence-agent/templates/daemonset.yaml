@@ -40,6 +40,10 @@ spec:
   selector:
     matchLabels:
       {{- include "fleet-intelligence-agent.selectorLabels" . | nindent 6 }}
+  {{- with $daemonset.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   template:
     metadata:
       labels:

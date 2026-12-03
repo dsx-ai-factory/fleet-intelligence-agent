@@ -33,6 +33,9 @@ podAnnotations: {}
 daemonset:
   # DaemonSet annotations; these take precedence over commonAnnotations.
   annotations: {}
+  # DaemonSet update strategy. Empty uses the Kubernetes default
+  # (RollingUpdate with maxUnavailable: 1).
+  updateStrategy: {}
 
 hostPID: true
 runtimeClassName: nvidia
