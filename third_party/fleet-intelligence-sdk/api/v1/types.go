@@ -529,12 +529,8 @@ type MachineDiskDevice struct {
 	Type       string   `json:"type,omitempty"`
 	Size       int64    `json:"size,omitempty"`
 	Used       int64    `json:"used,omitempty"`
-	Rota       bool     `json:"rota,omitempty"`
-	Serial     string   `json:"serial,omitempty"`
 	WWN        string   `json:"wwn,omitempty"`
-	Vendor     string   `json:"vendor,omitempty"`
 	Model      string   `json:"model,omitempty"`
-	Rev        string   `json:"rev,omitempty"`
 	MountPoint string   `json:"mountPoint,omitempty"`
 	FSType     string   `json:"fsType,omitempty"`
 	PartUUID   string   `json:"partUUID,omitempty"`

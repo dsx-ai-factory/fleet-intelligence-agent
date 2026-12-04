@@ -20,12 +20,8 @@ type FlattenedBlockDevice struct {
 	Name       string `json:"name,omitempty"`
 	Type       string `json:"type,omitempty"`
 	Size       uint64 `json:"size,omitempty"`
-	Rota       bool   `json:"rota,omitempty"`
-	Serial     string `json:"serial,omitempty"`
 	WWN        string `json:"wwn,omitempty"`
-	Vendor     string `json:"vendor,omitempty"`
 	Model      string `json:"model,omitempty"`
-	Rev        string `json:"rev,omitempty"`
 	MountPoint string `json:"mountpoint,omitempty"`
 	FSType     string `json:"fstype,omitempty"`
 	FSUsed     uint64 `json:"fsused,omitempty"`
@@ -61,12 +57,8 @@ func flattenBlockDevice(blk BlockDevice, parentName string, depth int, all map[s
 		Name:       blk.Name,
 		Type:       blk.Type,
 		Size:       blk.Size.Uint64,
-		Rota:       blk.Rota.Bool,
-		Serial:     blk.Serial,
 		WWN:        blk.WWN,
-		Vendor:     blk.Vendor,
 		Model:      blk.Model,
-		Rev:        blk.Rev,
 		MountPoint: blk.MountPoint,
 		FSType:     blk.FSType,
 		FSUsed:     blk.FSUsed.Uint64,
