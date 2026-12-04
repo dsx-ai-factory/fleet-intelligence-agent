@@ -87,6 +87,13 @@ func EmitNewIncidentEvents(
 	}
 }
 
+// The pinned go-dcgm Go constants predate these error codes. DCGM reuses the
+// old sentinel value (117) for DCGM_FR_TEST_SKIPPED in newer HostEngines.
+const (
+	dcgmFRTestSkipped   dcgm.HealthCheckErrorCode = 117
+	dcgmFRIMEXUnhealthy dcgm.HealthCheckErrorCode = 122
+)
+
 var healthCheckErrorCodeNames = map[dcgm.HealthCheckErrorCode]string{
 	dcgm.DCGM_FR_OK:                              "DCGM_FR_OK",
 	dcgm.DCGM_FR_UNKNOWN:                         "DCGM_FR_UNKNOWN",
@@ -205,7 +212,8 @@ var healthCheckErrorCodeNames = map[dcgm.HealthCheckErrorCode]string{
 	dcgm.DCGM_FR_BROKEN_P2P_PCIE_WRITER_DEVICE:   "DCGM_FR_BROKEN_P2P_PCIE_WRITER_DEVICE",
 	dcgm.DCGM_FR_BROKEN_P2P_NVLINK_MEMORY_DEVICE: "DCGM_FR_BROKEN_P2P_NVLINK_MEMORY_DEVICE",
 	dcgm.DCGM_FR_BROKEN_P2P_NVLINK_WRITER_DEVICE: "DCGM_FR_BROKEN_P2P_NVLINK_WRITER_DEVICE",
-	dcgm.DCGM_FR_ERROR_SENTINEL:                  "DCGM_FR_ERROR_SENTINEL",
+	dcgmFRTestSkipped:                            "DCGM_FR_TEST_SKIPPED",
+	dcgmFRIMEXUnhealthy:                          "DCGM_FR_IMEX_UNHEALTHY",
 }
 
 var healthSystemNames = map[dcgm.HealthSystem]string{
@@ -337,7 +345,7 @@ func FormatIncidents(prefix string, incidents []EnrichedIncident) string {
 
 func healthCheckErrorCodeString(code dcgm.HealthCheckErrorCode) string {
 	// Some DCGM codes have multiple macro aliases for the same numeric value.
-	// We return the first canonical name defined in the pinned go-dcgm constants.
+	// We return the first canonical name for each supported error code.
 	if name, ok := healthCheckErrorCodeNames[code]; ok {
 		return name
 	}
