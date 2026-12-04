@@ -48,6 +48,12 @@ printf '%s' "$ENROLL_TOKEN" | kubectl create secret generic "$ENROLL_TOKEN_SECRE
 
 ## Install or upgrade
 
+If your nodes do not use Fabric Manager, add
+`--set fabricManagerLog.enabled=false` to the Helm command or set the value in
+your values file. This omits the volume and its mount. By default, the
+read-only mount uses a `FileOrCreate` host path, which can create the log file
+if it is missing on the host.
+
 For an existing GHCR installation, keep the same release name and namespace.
 Replace saved image repository or version overrides with the NGC references
 for your selected release, while preserving enrollment settings and agent

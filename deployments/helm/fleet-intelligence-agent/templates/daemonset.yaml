@@ -229,9 +229,11 @@ spec:
             - name: pstore
               mountPath: /var/lib/systemd/pstore
               readOnly: true
+            {{- if .Values.fabricManagerLog.enabled }}
             - name: fabricmanager-log
               mountPath: /var/log/fabricmanager.log
               readOnly: true
+            {{- end }}
             - name: state
               mountPath: /var/lib/fleetint
             {{- if eq $workloadSource "hpc" }}
@@ -257,10 +259,12 @@ spec:
         - name: pstore
           hostPath:
             path: /var/lib/systemd/pstore
+        {{- if .Values.fabricManagerLog.enabled }}
         - name: fabricmanager-log
           hostPath:
             path: /var/log/fabricmanager.log
             type: FileOrCreate
+        {{- end }}
         - name: state
           hostPath:
             path: /var/lib/fleetint
