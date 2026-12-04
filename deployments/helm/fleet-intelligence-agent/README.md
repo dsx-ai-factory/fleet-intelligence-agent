@@ -58,6 +58,7 @@ Common values (defaults from `values.yaml`):
 | `retentionPeriod` | `24h` | Retention period for stored metrics and events. |
 | `components` | `all` | Enabled components. |
 | `enableFaultInjection` | `false` | Enable the localhost-only fault injection endpoint for testing; does not inject faults automatically. |
+| `fabricManagerLog.enabled` | `true` | Mount the host Fabric Manager log. Set to `false` to omit the mount and avoid creating a missing host log file. |
 | `workloadAttribution.source` | unset | Workload assignment source. Currently supported value: `hpc`. Leaving it unset disables workload attribution. |
 | `workloadAttribution.hpc.jobMappingDir` | `""` | Host mapping directory mounted read-only when the source is `hpc`; an explicit absolute path is required. |
 | `workloadAttribution.hpc.gpuIdentifier` | `dcgm_index` | Mapping filename identifier: `dcgm_index` or `uuid`. |
