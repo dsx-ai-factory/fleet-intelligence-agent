@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -113,7 +114,7 @@ func TestFileReaderSkipsInvalidUTF8JobID(t *testing.T) {
 func TestFileReaderRejectsTooManyJobIDsForGPU(t *testing.T) {
 	dir := t.TempDir()
 	var contents strings.Builder
-	for i := 0; i <= maxJobIDsPerMapping; i++ {
+	for i := 1; i <= maxJobIDsPerMapping+1; i++ {
 		fmt.Fprintln(&contents, i)
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "0"), []byte(contents.String()), 0o600))
@@ -121,4 +122,40 @@ func TestFileReaderRejectsTooManyJobIDsForGPU(t *testing.T) {
 	mapping, err := NewFileReader(dir, GPUIdentifierDCGMIndex).Read()
 	require.NoError(t, err)
 	require.Empty(t, mapping)
+}
+
+func TestFileReaderIgnoresZeroJobID(t *testing.T) {
+	dir := t.TempDir()
+	// A Slurm epilog following the dcgm-exporter convention writes "0" when
+	// the job ends, so the GPU is idle.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "0"), []byte("0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "1"), []byte("0\n123\n 0 \n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "2.1"), []byte("0"), 0o600))
+	// Only an exact "0" is the idle marker.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "3"), []byte("00\n0_1\n"), 0o600))
+
+	mapping, err := NewFileReader(dir, GPUIdentifierDCGMIndex).Read()
+	require.NoError(t, err)
+	require.ElementsMatch(t, Mapping{
+		{PhysicalGPUIdentifier: "1", JobIDs: []string{"123"}},
+		{PhysicalGPUIdentifier: "3", JobIDs: []string{"00", "0_1"}},
+	}, mapping)
+}
+
+func TestFileReaderZeroJobIDDoesNotCountTowardLimit(t *testing.T) {
+	dir := t.TempDir()
+	var contents strings.Builder
+	want := make([]string, 0, maxJobIDsPerMapping)
+	for i := 0; i <= maxJobIDsPerMapping; i++ {
+		fmt.Fprintln(&contents, i)
+		if i > 0 {
+			want = append(want, fmt.Sprint(i))
+		}
+	}
+	sort.Strings(want)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "0"), []byte(contents.String()), 0o600))
+
+	mapping, err := NewFileReader(dir, GPUIdentifierDCGMIndex).Read()
+	require.NoError(t, err)
+	require.Equal(t, Mapping{{PhysicalGPUIdentifier: "0", JobIDs: want}}, mapping)
 }
