@@ -92,6 +92,21 @@ func TestConvertBusIDToUUIDNormalizesDCGMDomain(t *testing.T) {
 	assert.Empty(t, convertBusIDToUUID("invalid", devices))
 }
 
+func TestMatchMIGAttributedXidResolvesPhysicalGPU(t *testing.T) {
+	devices := map[string]nvidiadcgm.DeviceInfo{
+		"GPU-test-uuid": {BusID: "00000000:04:00.0"},
+	}
+
+	for _, line := range []string{
+		"NVRM: Xid (PCI:0000:04:00 GPU-I:05): 94, pid=7194, name=python3, Contained: CE User Channel (0x9). RST: No, D-RST: No",
+		"NVRM: Xid (PCI:0000:04:00 GPU-I:01 GPU-CI:02): 43, pid=1234, name=python3, Ch 00000008",
+	} {
+		xidErr := Match(line)
+		require.NotNilf(t, xidErr, "Match(%q) expected non-nil", line)
+		assert.Equalf(t, "GPU-test-uuid", convertBusIDToUUID(xidErr.DeviceUUID, devices), "Match(%q) device %q", line, xidErr.DeviceUUID)
+	}
+}
+
 func TestStateUpdateBasedOnEvents(t *testing.T) {
 	t.Run("no event found", func(t *testing.T) {
 		state := evolveHealthyState(eventstore.Events{}, nil, DefaultRebootThreshold)

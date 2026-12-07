@@ -46,6 +46,21 @@ func TestExtractNVRMXid(t *testing.T) {
 			input:    "[...] NVRM: Xid (0000:03:00): 14, Channel 00000001",
 			expected: 14,
 		},
+		{
+			name:     "MIG GPU instance attribution",
+			input:    "NVRM: Xid (PCI:0000:01:00 GPU-I:05): 94, pid=7194, name=python3, Contained: CE User Channel (0x9). RST: No, D-RST: No",
+			expected: 94,
+		},
+		{
+			name:     "MIG GPU and compute instance attribution",
+			input:    "[...] NVRM: Xid (PCI:0000:01:00 GPU-I:01 GPU-CI:02): 43, pid=1234, name=python3, Ch 00000008",
+			expected: 43,
+		},
+		{
+			name:     "unknown attribution suffix",
+			input:    "NVRM: Xid (PCI:0000:01:00 foo): 79, GPU has fallen off the bus.",
+			expected: 0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -83,6 +98,21 @@ func TestExtractNVRMXidDeviceUUID(t *testing.T) {
 			name:     "device ID with PCI prefix without timestamp",
 			input:    "NVRM: Xid (PCI:0000:05:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.",
 			expected: "PCI:0000:05:00",
+		},
+		{
+			name:     "device ID excludes MIG GPU instance",
+			input:    "NVRM: Xid (PCI:0000:01:00 GPU-I:05): 94, pid=7194, name=python3, Contained: CE User Channel (0x9). RST: No, D-RST: No",
+			expected: "PCI:0000:01:00",
+		},
+		{
+			name:     "device ID excludes MIG GPU and compute instance",
+			input:    "[...] NVRM: Xid (PCI:0000:01:00 GPU-I:01 GPU-CI:02): 43, pid=1234, name=python3, Ch 00000008",
+			expected: "PCI:0000:01:00",
+		},
+		{
+			name:     "unknown attribution suffix",
+			input:    "NVRM: Xid (PCI:0000:01:00 foo): 79, GPU has fallen off the bus.",
+			expected: "",
 		},
 		{
 			name:     "no device ID",
@@ -136,6 +166,39 @@ func TestMatch(t *testing.T) {
 		{
 			name:      "invalid XID number",
 			input:     "NVRM: Xid error: xyz, invalid data",
+			expectNil: true,
+		},
+		{
+			name:           "XID attributed to a MIG GPU instance",
+			input:          "NVRM: Xid (PCI:0000:01:00 GPU-I:05): 94, pid=7194, name=python3, Contained: CE User Channel (0x9). RST: No, D-RST: No",
+			expectNil:      false,
+			expectedXid:    94,
+			expectedDevice: "PCI:0000:01:00",
+		},
+		{
+			name:           "XID attributed to a MIG GPU and compute instance",
+			input:          "[...] NVRM: Xid (PCI:0000:01:00 GPU-I:01 GPU-CI:02): 43, pid=1234, name=python3, Ch 00000008",
+			expectNil:      false,
+			expectedXid:    43,
+			expectedDevice: "PCI:0000:01:00",
+		},
+		{
+			name:           "XID attributed to a MIG compute instance without process",
+			input:          "NVRM: Xid (PCI:0000:01:00 GPU-I:01 GPU-CI:00): 13, Graphics Exception: ESR 0x405840=0x80000000",
+			expectNil:      false,
+			expectedXid:    13,
+			expectedDevice: "PCI:0000:01:00",
+		},
+		{
+			name:           "NVLink5 XID with MIG GPU instance attribution",
+			input:          "NVRM: Xid (PCI:0018:01:00 GPU-I:01): 149, NETIR_LINK_EVT Fatal XC0 i0 Link 09 (0x004525c6 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000)",
+			expectNil:      false,
+			expectedXid:    149,
+			expectedDevice: "PCI:0018:01:00",
+		},
+		{
+			name:      "unknown attribution suffix",
+			input:     "NVRM: Xid (PCI:0000:01:00 foo): 79, GPU has fallen off the bus.",
 			expectNil: true,
 		},
 		{

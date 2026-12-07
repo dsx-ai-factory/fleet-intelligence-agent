@@ -294,6 +294,33 @@ func TestExtractNVRMXidInfoExtended(t *testing.T) {
 			expectedErrorStatus: 0x00000000,
 			shouldMatch:         true,
 		},
+		// MIG attribution follows the PCI address and is not part of the device ID
+		{
+			name:                "XID 149 NETIR_LINK_EVT with MIG GPU instance",
+			logLine:             "NVRM: Xid (PCI:0018:01:00 GPU-I:01): 149, NETIR_LINK_EVT Fatal XC0 i0 Link 09 (0x004525c6 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000)",
+			expectedXid:         149,
+			expectedDeviceUUID:  "0018:01:00",
+			expectedSubCode:     4,
+			expectedSubCodeName: "NETIR_LINK_EVT",
+			expectedSeverity:    "Fatal",
+			expectedLink:        9,
+			expectedIntrinfo:    0x004525c6,
+			expectedErrorStatus: 0x00000000,
+			shouldMatch:         true,
+		},
+		{
+			name:                "XID 145 RLW_RXPIPE with MIG GPU and compute instance and pid",
+			logLine:             "NVRM: Xid (PCI:0018:01:00 GPU-I:01 GPU-CI:02): 145, pid=876767, name=python3, RLW_RXPIPE Nonfatal XC0 i0 Link 13 (0x0409a0c2 0x00000008 0x00000001 0x00000000 0x00100000 0x00000004)",
+			expectedXid:         145,
+			expectedDeviceUUID:  "0018:01:00",
+			expectedSubCode:     0,
+			expectedSubCodeName: "RLW_RXPIPE",
+			expectedSeverity:    "Nonfatal",
+			expectedLink:        13,
+			expectedIntrinfo:    0x0409a0c2,
+			expectedErrorStatus: 0x00000008,
+			shouldMatch:         true,
+		},
 	}
 
 	for _, tt := range tests {
