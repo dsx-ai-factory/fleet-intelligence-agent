@@ -16,6 +16,8 @@
 package hpcjob
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,8 +25,39 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
+
+// captureWarnings routes the package logger to a file for the duration of the
+// test and returns a function that decodes the warnings written so far.
+func captureWarnings(t *testing.T) func() []map[string]any {
+	t.Helper()
+	logFile := filepath.Join(t.TempDir(), "agent.log")
+	previous := log.Logger
+	log.Logger = log.CreateLoggerWithLumberjack(logFile, 1, zapcore.WarnLevel)
+	t.Cleanup(func() { log.Logger = previous })
+
+	return func() []map[string]any {
+		t.Helper()
+		contents, err := os.ReadFile(logFile)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		require.NoError(t, err)
+		var entries []map[string]any
+		for _, line := range bytes.Split(bytes.TrimSpace(contents), []byte{'\n'}) {
+			if len(line) == 0 {
+				continue
+			}
+			var entry map[string]any
+			require.NoError(t, json.Unmarshal(line, &entry))
+			entries = append(entries, entry)
+		}
+		return entries
+	}
+}
 
 func TestFileReaderDCGMIndex(t *testing.T) {
 	dir := t.TempDir()
@@ -158,4 +191,49 @@ func TestFileReaderZeroJobIDDoesNotCountTowardLimit(t *testing.T) {
 	mapping, err := NewFileReader(dir, GPUIdentifierDCGMIndex).Read()
 	require.NoError(t, err)
 	require.Equal(t, Mapping{{PhysicalGPUIdentifier: "0", JobIDs: want}}, mapping)
+}
+
+func TestFileReaderWarnsAboutSkippedMappingFiles(t *testing.T) {
+	warnings := captureWarnings(t)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "0"), []byte("123\n"), 0o600))
+	var tooManyJobIDs strings.Builder
+	for i := 1; i <= maxJobIDsPerMapping+1; i++ {
+		fmt.Fprintln(&tooManyJobIDs, i)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "1"), []byte(tooManyJobIDs.String()), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "2"), bytes.Repeat([]byte("1\n"), maxMappingFileSize/2+1), 0o600))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "3"), 0o700))
+
+	mapping, err := NewFileReader(dir, GPUIdentifierDCGMIndex).Read()
+	require.NoError(t, err)
+	require.Equal(t, Mapping{{PhysicalGPUIdentifier: "0", JobIDs: []string{"123"}}}, mapping)
+
+	reasons := make(map[string]string)
+	for _, entry := range warnings() {
+		require.Equal(t, "warn", entry["level"])
+		require.Equal(t, "skipped HPC job mapping file", entry["msg"])
+		mappingFile, ok := entry["mappingFile"].(string)
+		require.True(t, ok, "warning has no mappingFile: %v", entry)
+		reason, ok := entry["error"].(string)
+		require.True(t, ok, "warning has no error: %v", entry)
+		require.NotContains(t, reasons, mappingFile)
+		reasons[mappingFile] = reason
+	}
+	require.Len(t, reasons, 3)
+	require.Contains(t, reasons["1"], "unique job IDs")
+	require.Contains(t, reasons["2"], "bytes")
+	require.Contains(t, reasons["3"], "not a regular file")
+}
+
+func TestFileReaderDoesNotWarnAboutIdleMapping(t *testing.T) {
+	warnings := captureWarnings(t)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "0"), []byte("0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "1"), []byte("123\n"), 0o600))
+
+	mapping, err := NewFileReader(dir, GPUIdentifierDCGMIndex).Read()
+	require.NoError(t, err)
+	require.Equal(t, Mapping{{PhysicalGPUIdentifier: "1", JobIDs: []string{"123"}}}, mapping)
+	require.Empty(t, warnings())
 }
