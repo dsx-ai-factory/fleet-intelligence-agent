@@ -272,6 +272,29 @@ func configureLoopConfigFromEnv(cfg *config.Config) error {
 	return nil
 }
 
+func configureOsqueryExtensionFromEnv(cfg *config.Config) error {
+	if cfg.OsqueryExtension == nil {
+		return nil
+	}
+	ext := cfg.OsqueryExtension
+	if err := setBoolFromEnv("FLEETINT_OSQUERY_EXTENSION_ENABLED", &ext.Enabled, "set osquery extension enabled from env", "osquery_extension_enabled"); err != nil {
+		return err
+	}
+	if val := os.Getenv("FLEETINT_OSQUERY_EXTENSION_SOCKET"); val != "" {
+		ext.SocketPath = val
+		log.Logger.Infow("set osquery extension socket from env", "osquery_extension_socket", val)
+	}
+	if err := setDurationFromEnv("FLEETINT_OSQUERY_EXTENSION_REFRESH_INTERVAL", &ext.RefreshInterval, "set osquery extension refresh interval from env", "osquery_extension_refresh_interval", config.MinOsqueryExtensionRefreshInterval, 0); err != nil {
+		return err
+	}
+	// Set but empty skips nvidia-smi, so this reads presence, not value.
+	if val, ok := os.LookupEnv("FLEETINT_OSQUERY_EXTENSION_NVIDIA_SMI"); ok {
+		ext.NvidiaSMIPath = val
+		log.Logger.Infow("set osquery extension nvidia-smi path from env", "osquery_extension_nvidia_smi", val)
+	}
+	return nil
+}
+
 func configureWorkloadAttribution(cfg *config.Config, source, hpcJobMappingDir, hpcGPUIdentifier string) {
 	if source == "" && hpcJobMappingDir == "" {
 		return
@@ -370,6 +393,9 @@ func runCommand(cliContext *cli.Context) error {
 	}
 	if err := configureLoopConfigFromEnv(cfg); err != nil {
 		return fmt.Errorf("failed to configure loop settings from environment variables: %w", err)
+	}
+	if err := configureOsqueryExtensionFromEnv(cfg); err != nil {
+		return fmt.Errorf("failed to configure osquery extension from environment variables: %w", err)
 	}
 	log.Logger.Infow("health exporter configuration", "cfg", cfg.HealthExporter)
 

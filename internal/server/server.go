@@ -61,6 +61,7 @@ import (
 	inventorysink "github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory/sink"
 	inventorysource "github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory/source"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/machineinfo"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/osqueryext"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/registry"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/workloadmetrics"
 )
@@ -417,6 +418,7 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *config.Config
 
 	s.startInventoryLoop(loopCtx, config, dcgmInstance)
 	s.startAttestationLoop(loopCtx, config)
+	s.startOsqueryExtension(loopCtx, config, dcgmInstance)
 
 	// Create and start health exporter with all dependencies if enabled
 	if config.HealthExporter != nil {
@@ -537,6 +539,54 @@ func (s *Server) startAttestationLoop(ctx context.Context, cfg *config.Config) {
 			log.Logger.Errorw("attestation loop exited", "error", err)
 		}
 	}()
+}
+
+// startOsqueryExtension serves fleetint's GPU tables to a local osqueryd when the
+// osquery extension is enabled. It waits for osqueryd's socket and reconnects
+// whenever osqueryd restarts, so it can start before osqueryd does.
+func (s *Server) startOsqueryExtension(ctx context.Context, cfg *config.Config, dcgmInstance nvidiadcgm.Instance) {
+	extCfg := cfg.OsqueryExtension
+	if extCfg == nil || !extCfg.Enabled {
+		log.Logger.Infow("osquery extension disabled, skipping")
+		return
+	}
+
+	opts := osqueryext.Options{
+		SocketPath:      extCfg.SocketPath,
+		RefreshInterval: extCfg.RefreshInterval.Duration,
+		NvidiaSMIPath:   extCfg.NvidiaSMIPath,
+		AgentID:         s.agentUUID,
+		Health:          componentHealth(s.componentsRegistry),
+	}
+	if dcgmInstance != nil {
+		opts.DCGMDevices = dcgmInstance.GetDevices
+	}
+	log.Logger.Infow("osquery extension starting",
+		"socket", opts.SocketPath, "refresh_interval", opts.RefreshInterval)
+
+	ext := osqueryext.New(opts)
+	s.loopWG.Add(1)
+	go func() {
+		defer s.loopWG.Done()
+		if err := ext.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Logger.Errorw("osquery extension exited", "error", err)
+		}
+	}()
+}
+
+// componentHealth reads every registered component's latest health states.
+func componentHealth(reg components.Registry) func() []osqueryext.ComponentHealth {
+	return func() []osqueryext.ComponentHealth {
+		if reg == nil {
+			return nil
+		}
+		all := reg.All()
+		out := make([]osqueryext.ComponentHealth, 0, len(all))
+		for _, c := range all {
+			out = append(out, osqueryext.ComponentHealth{Component: c.Name(), States: c.LastHealthStates()})
+		}
+		return out
+	}
 }
 
 // GetHealthExporter returns the health exporter instance (for offline mode access)
