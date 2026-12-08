@@ -6,7 +6,9 @@ package disk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -17,30 +19,57 @@ import (
 	"github.com/dustin/go-humanize"
 )
 
-// Runs "findmnt --target [TARGET] --json --df" and parses the output.
-// Falls back to running without --df flag if it fails (e.g., in containers with overlay filesystems).
+// FindMnt reads mount identity and usage. If --df fails, it returns mount identity alone.
 func FindMnt(ctx context.Context, target string) (*FindMntOutput, error) {
+	return findMnt(ctx, target, "TARGET,SOURCE,FSTYPE", true)
+}
+
+// FindMntSource returns the first source for the mount containing target.
+func FindMntSource(ctx context.Context, target string) (string, error) {
+	out, err := findMnt(ctx, target, "SOURCE", false)
+	if err != nil {
+		return "", err
+	}
+	if len(out.Filesystems) == 0 || len(out.Filesystems[0].Sources) == 0 {
+		return "", nil
+	}
+	return out.Filesystems[0].Sources[0], nil
+}
+
+func findMntFstype(ctx context.Context, target string) (*FindMntOutput, error) {
+	return findMnt(ctx, target, "FSTYPE", false)
+}
+
+func findMnt(ctx context.Context, target, columns string, includeUsage bool) (*FindMntOutput, error) {
 	findmntPath, err := file.LocateExecutable("findmnt")
 	if err != nil {
 		return nil, err
 	}
 
-	// Try with --df flag first to get disk usage statistics
-	output, err := exec.CommandContext(ctx, findmntPath, "--target", target, "--json", "--df").CombinedOutput()
-
-	// If --df flag fails (common in containers with overlay fs), try without it
-	if err != nil {
-		log.Logger.Debugw("findmnt with --df failed, retrying without --df flag", "error", err, "target", target)
-
-		output, err = exec.CommandContext(ctx, findmntPath, "--target", target, "--json").CombinedOutput()
-		if err != nil {
-			return nil, fmt.Errorf("failed to read findmnt output: %w (output: %s)", err, string(output))
+	run := func(withUsage bool) ([]byte, error) {
+		args := []string{"--target", target, "--json"}
+		outputColumns := columns
+		if withUsage {
+			args = append(args, "--df")
+			outputColumns += ",SIZE,USED,AVAIL,USE%"
 		}
+		args = append(args, "--output", outputColumns)
+		cmd := exec.CommandContext(ctx, findmntPath, args...)
+		cmd.Stderr = io.Discard
+		return cmd.Output()
+	}
+	output, err := run(includeUsage)
+	if err != nil && includeUsage {
+		log.Logger.Debugw("findmnt with --df failed, retrying without --df flag", "error", err, "target", target)
+		output, err = run(false)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read findmnt output: %w", err)
 	}
 
 	out, err := ParseFindMntOutput(string(output))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("failed to parse findmnt output")
 	}
 	out.Target = target
 	return out, nil

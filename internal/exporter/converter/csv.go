@@ -345,9 +345,6 @@ func (c *csvConverter) writeMachineInfoCSV(outputDir, filename string, data *col
 				{prefix + " Mount Point", device.MountPoint},
 				{prefix + " FS Type", device.FSType},
 			}
-			if device.Serial != "" {
-				deviceRecords = append(deviceRecords, []string{prefix + " Serial", device.Serial})
-			}
 			if device.Model != "" {
 				deviceRecords = append(deviceRecords, []string{prefix + " Model", device.Model})
 			}

@@ -4,32 +4,49 @@
 package host
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestScanUUIDFromDmidecode(t *testing.T) {
-	f, err := os.Open("testdata/dmidecode")
-	if err != nil {
+func TestGetDmidecodeUUID(t *testing.T) {
+	const want = "4c4c4544-0053-5210-8038-c8c04f583034"
+	const secret = "PRIVATE-HARDWARE-ID"
+	const stub = `#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = -s ] && [ "$2" = system-uuid ] || exit 2
+printf '%s\n' "$DMI_STDOUT"
+printf '%s\n' "$DMI_STDERR" >&2
+exit "$DMI_STATUS"
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dmidecode"), []byte(stub), 0700); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_ = f.Close()
-	}()
+	t.Setenv("PATH", dir)
+	t.Setenv("DMI_STDERR", secret)
 
-	scanner := bufio.NewScanner(f)
-	uuid := ""
-	for scanner.Scan() {
-		uuid = extractUUID(scanner.Text())
-		if uuid != "" {
-			break
-		}
-	}
-	if uuid != "4c4c4544-0053-5210-8038-c8c04f583034" {
-		t.Errorf("expected UUID to be 4c4c4544-0053-5210-8038-c8c04f583034, got %s", uuid)
+	for _, tc := range []struct {
+		name, stdout, status, want string
+	}{
+		{"valid with stderr warning", want, "0", want},
+		{"SMBIOS comment on stdout", "# SMBIOS warning\n#\n" + want, "0", want},
+		{"invalid output", secret, "0", ""},
+		{"only a comment", "# " + secret, "0", ""},
+		{"command failed", secret, "1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DMI_STDOUT", tc.stdout)
+			t.Setenv("DMI_STATUS", tc.status)
+			got, err := GetDmidecodeUUID(t.Context())
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("GetDmidecodeUUID() = (%q, %v), want %q", got, err, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), secret) {
+				t.Fatalf("error contains command output: %v", err)
+			}
+		})
 	}
 }
 
@@ -63,22 +80,6 @@ func TestValidateDmidecodeUUID(t *testing.T) {
 				t.Fatalf("validateDmidecodeUUID() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
-	}
-}
-
-func TestParseDmidecodeUUIDFromOutput(t *testing.T) {
-	output := `# dmidecode 3.5
-System Information
-	Manufacturer: Dell Inc.
-	UUID: 4c4c4544-0047-4210-8035-c8c04f583034
-`
-
-	id, err := parseDmidecodeUUIDFromOutput(output)
-	if err != nil {
-		t.Fatalf("parseDmidecodeUUIDFromOutput() error = %v", err)
-	}
-	if id != "4c4c4544-0047-4210-8035-c8c04f583034" {
-		t.Fatalf("parseDmidecodeUUIDFromOutput() = %q, want valid UUID", id)
 	}
 }
 

@@ -5,9 +5,82 @@ package disk
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestFindMntRequestsOnlyConsumedColumns(t *testing.T) {
+	const stub = `#!/bin/sh
+printf '%s\n' "$*" >> "$FINDMNT_CALLS"
+if [ "$FINDMNT_FAIL" = yes ]; then
+	echo "PRIVATE-MOUNT-OPTION" >&2
+	exit 1
+fi
+if [ "$4" = --df ]; then
+	[ "$NO_DF" = yes ] && exit 1
+	echo '{"filesystems":[{"target":"/data","size":"1G"}]}'
+else
+	echo '{"filesystems":[{"target":"/data","fstype":"ext4","source":"/dev/sda1[/data]"}]}'
+fi
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "findmnt"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	calls := filepath.Join(dir, "calls")
+	t.Setenv("FINDMNT_CALLS", calls)
+	t.Setenv("FINDMNT_FAIL", "")
+	t.Setenv("NO_DF", "")
+
+	source, err := FindMntSource(t.Context(), "/data")
+	if err != nil || source != "/dev/sda1" {
+		t.Fatalf("FindMntSource() = %q, %v; want /dev/sda1", source, err)
+	}
+	if fstype := getFstypeFromFindmnt(t.Context(), "/data"); fstype != "ext4" {
+		t.Errorf("getFstypeFromFindmnt() = %q, want ext4", fstype)
+	}
+	out, err := FindMnt(t.Context(), "/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Filesystems) != 1 || out.Filesystems[0].SizeBytes == 0 {
+		t.Fatalf("expected one filesystem with a positive size, got %+v", out.Filesystems)
+	}
+
+	t.Setenv("NO_DF", "yes")
+	out, err = FindMnt(t.Context(), "/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Filesystems) != 1 || out.Filesystems[0].MountedPoint != "/data" || out.Filesystems[0].SizeBytes != 0 {
+		t.Fatalf("expected /data with no usage after --df failed, got %+v", out.Filesystems)
+	}
+	got, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantCalls = `--target /data --json --output SOURCE
+--target /data --json --output FSTYPE
+--target /data --json --df --output TARGET,SOURCE,FSTYPE,SIZE,USED,AVAIL,USE%
+--target /data --json --df --output TARGET,SOURCE,FSTYPE,SIZE,USED,AVAIL,USE%
+--target /data --json --output TARGET,SOURCE,FSTYPE
+`
+	if string(got) != wantCalls {
+		t.Errorf("unexpected findmnt calls\ngot:\n%swant:\n%s", got, wantCalls)
+	}
+
+	t.Setenv("FINDMNT_FAIL", "yes")
+	_, err = FindMnt(t.Context(), "/data")
+	if err == nil {
+		t.Fatal("expected failed findmnt command to return an error")
+	}
+	if strings.Contains(err.Error(), "PRIVATE-MOUNT-OPTION") {
+		t.Error("findmnt error contains private command output")
+	}
+}
 
 func TestParseFindMntOutput(t *testing.T) {
 	for _, file := range []string{"findmnt.0.json", "findmnt.1.json"} {
