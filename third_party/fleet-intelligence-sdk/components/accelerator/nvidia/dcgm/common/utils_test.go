@@ -120,8 +120,11 @@ func TestHealthCheckErrorCodeString(t *testing.T) {
 	if got := healthCheckErrorCodeString(dcgm.DCGM_FR_XID_ERROR); got != "DCGM_FR_XID_ERROR" {
 		t.Fatalf("healthCheckErrorCodeString(late known) = %q", got)
 	}
-	if got := healthCheckErrorCodeString(dcgm.DCGM_FR_ERROR_SENTINEL); got != "DCGM_FR_ERROR_SENTINEL" {
-		t.Fatalf("healthCheckErrorCodeString(sentinel) = %q", got)
+	if got := healthCheckErrorCodeString(dcgm.HealthCheckErrorCode(117)); got != "DCGM_FR_TEST_SKIPPED" {
+		t.Errorf("healthCheckErrorCodeString(117) = %q, want DCGM_FR_TEST_SKIPPED", got)
+	}
+	if got := healthCheckErrorCodeString(dcgm.HealthCheckErrorCode(122)); got != "DCGM_FR_IMEX_UNHEALTHY" {
+		t.Errorf("healthCheckErrorCodeString(122) = %q, want DCGM_FR_IMEX_UNHEALTHY", got)
 	}
 	if got := healthCheckErrorCodeString(dcgm.HealthCheckErrorCode(9999)); got != "DCGM_FR_UNKNOWN(9999)" {
 		t.Fatalf("healthCheckErrorCodeString(unknown) = %q", got)

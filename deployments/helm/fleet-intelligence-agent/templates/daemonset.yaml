@@ -16,6 +16,7 @@
 {{- $workloadSource := default "" .Values.workloadAttribution.source -}}
 {{- $hpcJobMappingDir := dig "hpc" "jobMappingDir" "" .Values.workloadAttribution -}}
 {{- $hpcGPUIdentifier := dig "hpc" "gpuIdentifier" "dcgm_index" .Values.workloadAttribution -}}
+{{- $mountFabricManagerLog := dig "enabled" true (.Values.fabricManagerLog | default dict) -}}
 {{- if and $workloadSource (ne $workloadSource "hpc") -}}
 {{- fail (printf "unsupported workloadAttribution.source %q; currently supported value: hpc" $workloadSource) -}}
 {{- end -}}
@@ -229,9 +230,11 @@ spec:
             - name: pstore
               mountPath: /var/lib/systemd/pstore
               readOnly: true
+            {{- if $mountFabricManagerLog }}
             - name: fabricmanager-log
               mountPath: /var/log/fabricmanager.log
               readOnly: true
+            {{- end }}
             - name: state
               mountPath: /var/lib/fleetint
             {{- if eq $workloadSource "hpc" }}
@@ -257,10 +260,12 @@ spec:
         - name: pstore
           hostPath:
             path: /var/lib/systemd/pstore
+        {{- if $mountFabricManagerLog }}
         - name: fabricmanager-log
           hostPath:
             path: /var/log/fabricmanager.log
             type: FileOrCreate
+        {{- end }}
         - name: state
           hostPath:
             path: /var/lib/fleetint
