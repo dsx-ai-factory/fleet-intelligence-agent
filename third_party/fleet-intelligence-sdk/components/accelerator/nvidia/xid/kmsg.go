@@ -16,19 +16,29 @@ const (
 	// [...] NVRM: Xid (PCI:0000:05:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.
 	// NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.
 	//
+	// When the driver attributes the Xid to a MIG GPU instance, and optionally
+	// a compute instance, it appends their IDs to the PCI address:
+	// NVRM: Xid (PCI:0000:01:00 GPU-I:05): 94, pid=7194, name=python3, Contained: ...
+	// NVRM: Xid (PCI:0000:01:00 GPU-I:01 GPU-CI:02): 43, pid=1234, name=python3, Ch 00000008
+	//
 	// ref.
 	// https://docs.nvidia.com/deploy/pdf/XID_Errors.pdf
 
 	// Combined regex to extract both device UUID and Xid error code in one match
-	// Group 1: Device UUID (with or without PCI: prefix)
+	// Group 1: Device UUID (with or without PCI: prefix), without MIG attribution
 	// Group 2: Xid error code
-	RegexNVRMXidCombined = `NVRM: Xid \(((?:PCI:)?[0-9a-fA-F:]+)\).*?: (\d+),`
+	RegexNVRMXidCombined = `NVRM: Xid \(((?:PCI:)?[0-9a-fA-F:]+)` + regexNVRMXidMIGAttribution + `\).*?: (\d+),`
 
 	// Extended regex for NVLink5 errors (XIDs 144-150) with subcode information
 	// Captures: PCI address, XID, optional pid/name, subcode name, severity, XC type, injection, link, intrinfo, errorstatus
 	// Example: NVRM: Xid (PCI:0018:01:00): 149, NETIR_LINK_EVT Fatal XC0 i0 Link 08 (0x004505c6 0x00000000 ...)
 	// Reference: https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html
-	RegexNVRMXidExtended = `NVRM: Xid \(PCI:([0-9a-fA-F:]+)\): (\d+)(?:, pid=(\d+), name=([^,]+))?, ([A-Z_]+(?:/[A-Z_]+)?)\s+(Nonfatal|Fatal)\s+(XC[01])\s+(i\d+)\s+Link\s+(-?\d+)\s+\((0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)(?:\s+(0x[0-9a-fA-F]+))?(?:\s+(0x[0-9a-fA-F]+))?(?:\s+(0x[0-9a-fA-F]+))?(?:\s+(0x[0-9a-fA-F]+))?`
+	RegexNVRMXidExtended = `NVRM: Xid \(PCI:([0-9a-fA-F:]+)` + regexNVRMXidMIGAttribution + `\): (\d+)(?:, pid=(\d+), name=([^,]+))?, ([A-Z_]+(?:/[A-Z_]+)?)\s+(Nonfatal|Fatal)\s+(XC[01])\s+(i\d+)\s+Link\s+(-?\d+)\s+\((0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)(?:\s+(0x[0-9a-fA-F]+))?(?:\s+(0x[0-9a-fA-F]+))?(?:\s+(0x[0-9a-fA-F]+))?(?:\s+(0x[0-9a-fA-F]+))?`
+
+	// regexNVRMXidMIGAttribution matches the optional MIG GPU instance and
+	// compute instance IDs that follow the PCI address. The groups are
+	// non-capturing so the device ID stays the PCI address alone.
+	regexNVRMXidMIGAttribution = `(?:\s+GPU-I:\d+)?(?:\s+GPU-CI:\d+)?`
 )
 
 var (
