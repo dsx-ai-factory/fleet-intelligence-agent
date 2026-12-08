@@ -211,7 +211,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Install OTel Collector Builder
-        run: go install go.opentelemetry.io/collector/cmd/builder@v0.156.0
+        run: go install go.opentelemetry.io/collector/cmd/builder@v0.166.0
 
       - name: Build fleetint-otelcol
         working-directory: otelcol

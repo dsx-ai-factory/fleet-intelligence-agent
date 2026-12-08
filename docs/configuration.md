@@ -140,7 +140,9 @@ The file format is based on the
 
 - Each regular file represents one whole GPU or MIG GPU instance.
 - Each line contains one active Slurm job ID, with at most 16 unique IDs per
-  mapping file.
+  mapping file. A file with more IDs is skipped and logged.
+- A line containing only `0` is ignored, as in dcgm-exporter: it is what an
+  Epilog hook writes when the job ends, so an idle GPU exports no relationship.
 - Removing a job ID or file stops new samples for that relationship on the next
   metrics scrape.
 

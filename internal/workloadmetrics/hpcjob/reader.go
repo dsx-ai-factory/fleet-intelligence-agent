@@ -19,6 +19,7 @@ package hpcjob
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -36,6 +37,9 @@ const (
 	maxJobIDLength     = 256
 	// maxJobIDsPerMapping bounds the number of identity series one mapping file can create.
 	maxJobIDsPerMapping = 16
+	// idleJobID is what a Slurm Epilog following the dcgm-exporter convention
+	// writes when a job ends. Slurm job IDs start at 1, so it never names a job.
+	idleJobID = "0"
 )
 
 // GPUIdentifierType selects how mapping filenames identify a GPU.
@@ -69,7 +73,8 @@ type Reader interface {
 
 // FileReader reads the file convention used by dcgm-exporter and FleetInt's
 // UUID extension. Each regular file is named for a GPU, optionally followed by
-// a GPU instance ID, and contains one job ID per line.
+// a GPU instance ID, and contains one job ID per line. As in dcgm-exporter, a
+// line containing only "0" marks an idle GPU and is not a job ID.
 type FileReader struct {
 	directory         string
 	gpuIdentifierType GPUIdentifierType
@@ -86,7 +91,9 @@ func (r *FileReader) GPUIdentifierType() GPUIdentifierType {
 }
 
 // Read reads a consistent-enough snapshot of the mapping directory. Mapping
-// writers are expected to use locking and atomic replacement.
+// writers are expected to use locking and atomic replacement. A mapping file
+// that cannot be read or exceeds a limit is skipped and logged, so one bad file
+// does not hide the other GPUs.
 func (r *FileReader) Read() (Mapping, error) {
 	directory, err := os.Open(r.directory)
 	if err != nil {
@@ -117,6 +124,15 @@ func (r *FileReader) Read() (Mapping, error) {
 
 		jobIDs, err := readJobIDs(directory, entry.Name())
 		if err != nil {
+			// A file removed between the directory listing and the open is a
+			// normal Epilog race, not a problem to report.
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Logger.Warnw(
+					"skipped HPC job mapping file",
+					"mappingFile", entry.Name(),
+					"error", err,
+				)
+			}
 			continue
 		}
 		if len(jobIDs) > 0 {
@@ -155,6 +171,10 @@ func parseMappingFilename(
 	return physicalGPUIdentifier, gpuInstanceID, true
 }
 
+// readJobIDs returns the sorted, de-duplicated job IDs in one mapping file,
+// opened relative to directory without following symlinks. Blank lines and the
+// idle marker "0" are skipped; invalid lines are counted and logged. A file
+// with more than maxJobIDsPerMapping unique job IDs is rejected as a whole.
 func readJobIDs(directory *os.File, filename string) ([]string, error) {
 	if directory == nil || filename == "" || filename == "." || filename == ".." || strings.ContainsRune(filename, os.PathSeparator) {
 		return nil, fmt.Errorf("invalid mapping filename %q", filename)
@@ -193,7 +213,7 @@ func readJobIDs(directory *os.File, filename string) ([]string, error) {
 	invalidLineCount := 0
 	for scanner.Scan() {
 		jobID := strings.TrimSpace(scanner.Text())
-		if jobID == "" {
+		if jobID == "" || jobID == idleJobID {
 			continue
 		}
 		if len(jobID) > maxJobIDLength || !utf8.ValidString(jobID) {

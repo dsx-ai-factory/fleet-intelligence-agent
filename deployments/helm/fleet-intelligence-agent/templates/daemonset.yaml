@@ -16,6 +16,7 @@
 {{- $workloadSource := default "" .Values.workloadAttribution.source -}}
 {{- $hpcJobMappingDir := dig "hpc" "jobMappingDir" "" .Values.workloadAttribution -}}
 {{- $hpcGPUIdentifier := dig "hpc" "gpuIdentifier" "dcgm_index" .Values.workloadAttribution -}}
+{{- $mountFabricManagerLog := dig "enabled" true (.Values.fabricManagerLog | default dict) -}}
 {{- if and $workloadSource (ne $workloadSource "hpc") -}}
 {{- fail (printf "unsupported workloadAttribution.source %q; currently supported value: hpc" $workloadSource) -}}
 {{- end -}}
@@ -40,6 +41,10 @@ spec:
   selector:
     matchLabels:
       {{- include "fleet-intelligence-agent.selectorLabels" . | nindent 6 }}
+  {{- with $daemonset.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   template:
     metadata:
       labels:
@@ -49,6 +54,10 @@ spec:
         {{- . | nindent 8 }}
       {{- end }}
     spec:
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       hostPID: {{ .Values.hostPID }}
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . | quote }}
@@ -100,8 +109,14 @@ spec:
               {{- if hasKey .Values.enroll "computeZone" }}
               --compute-zone {{ .Values.enroll.computeZone | quote }}
               {{- end }}
+          {{- $context := .Values.securityContext }}
+          {{- if hasKey .Values.enroll "securityContext" }}
+          {{- $context = index .Values.enroll "securityContext" }}
+          {{- end }}
+          {{- with $context }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             {{- range $name, $value := .Values.env }}
             {{- if ne (toString $value) "" }}
@@ -140,8 +155,14 @@ spec:
             - /usr/bin/fleetint
           args:
             - unenroll
+          {{- $context := .Values.securityContext }}
+          {{- if hasKey .Values.enroll "unenrollSecurityContext" }}
+          {{- $context = index .Values.enroll "unenrollSecurityContext" }}
+          {{- end }}
+          {{- with $context }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: dev
               mountPath: /dev
@@ -169,8 +190,10 @@ spec:
             - {{ printf "--hpc-job-mapping-dir=%s" (required "workloadAttribution.hpc.jobMappingDir is required when source is hpc" $hpcJobMappingDir) | quote }}
             - {{ printf "--hpc-gpu-identifier=%s" $hpcGPUIdentifier | quote }}
             {{- end }}
+          {{- with .Values.securityContext }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             {{- range $name, $value := .Values.env }}
             {{- if ne (toString $value) "" }}
@@ -207,9 +230,11 @@ spec:
             - name: pstore
               mountPath: /var/lib/systemd/pstore
               readOnly: true
+            {{- if $mountFabricManagerLog }}
             - name: fabricmanager-log
               mountPath: /var/log/fabricmanager.log
               readOnly: true
+            {{- end }}
             - name: state
               mountPath: /var/lib/fleetint
             {{- if eq $workloadSource "hpc" }}
@@ -235,10 +260,12 @@ spec:
         - name: pstore
           hostPath:
             path: /var/lib/systemd/pstore
+        {{- if $mountFabricManagerLog }}
         - name: fabricmanager-log
           hostPath:
             path: /var/log/fabricmanager.log
             type: FileOrCreate
+        {{- end }}
         - name: state
           hostPath:
             path: /var/lib/fleetint

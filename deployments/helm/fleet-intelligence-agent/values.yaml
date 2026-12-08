@@ -33,10 +33,17 @@ podAnnotations: {}
 daemonset:
   # DaemonSet annotations; these take precedence over commonAnnotations.
   annotations: {}
+  # DaemonSet update strategy. Empty uses the Kubernetes default
+  # (RollingUpdate with maxUnavailable: 1).
+  updateStrategy: {}
 
 hostPID: true
 runtimeClassName: nvidia
 
+# Optional pod-level context for the DaemonSet.
+podSecurityContext: {}
+
+# Container context for the agent and inheriting init containers.
 securityContext:
   privileged: true
   runAsUser: 0
@@ -76,6 +83,10 @@ deployEnv: prod
 # This does not inject faults automatically.
 enableFaultInjection: false
 
+# Disable on nodes where the Fabric Manager log is not used.
+fabricManagerLog:
+  enabled: true
+
 # Workload attribution is disabled when no source is configured. For HPC,
 # set source to hpc and provide hpc.jobMappingDir explicitly. HPC mapping
 # filenames use numeric DCGM indexes by default; set hpc.gpuIdentifier to uuid
@@ -93,6 +104,10 @@ enroll:
   tokenSecretName: ""
   tokenSecretKey: "token"
   tokenValue: ""
+  # Init container contexts inherit the top-level securityContext when omitted.
+  # Set a map to replace it or null to omit it from the container.
+  # securityContext: null
+  # unenrollSecurityContext: null
   # Optional enrollment metadata. Omit these keys to preserve stored values.
   # Set to "" explicitly to clear stored values.
   # nodeGroup: ""
