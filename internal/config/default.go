@@ -54,6 +54,24 @@ const (
 
 	// MinAttestationInterval is the shortest supported steady-state attestation interval.
 	MinAttestationInterval = 5 * time.Minute
+
+	// DefaultOsquerySocketPath is osqueryd's extension socket under orbit on bare metal.
+	DefaultOsquerySocketPath = "/opt/orbit/orbit-osquery.em"
+
+	// DefaultOsqueryExtensionRefreshInterval is how often the osquery GPU table is
+	// collected. GPU inventory rarely changes, so 30 minutes keeps it current.
+	DefaultOsqueryExtensionRefreshInterval = 30 * time.Minute
+
+	// MinOsqueryExtensionRefreshInterval is the shortest supported GPU table refresh interval.
+	MinOsqueryExtensionRefreshInterval = time.Minute
+
+	// MaxOsquerySocketPathLength is osquery-go's socket path limit: osqueryd appends
+	// ".<uuid>" and unix socket paths stop at 103 characters.
+	MaxOsquerySocketPathLength = 97
+
+	// DefaultOsqueryNvidiaSMIPath is the nvidia-smi binary the osquery extension runs
+	// for the two part-number columns no NVML or DCGM API exposes.
+	DefaultOsqueryNvidiaSMIPath = "nvidia-smi"
 )
 
 var (
@@ -94,6 +112,12 @@ func Default(ctx context.Context, opts ...OpOption) (*Config, error) {
 		Attestation: &AttestationConfig{
 			Enabled:  true,
 			Interval: metav1.Duration{Duration: 24 * time.Hour},
+		},
+		OsqueryExtension: &OsqueryExtensionConfig{
+			Enabled:         false,
+			SocketPath:      DefaultOsquerySocketPath,
+			RefreshInterval: metav1.Duration{Duration: DefaultOsqueryExtensionRefreshInterval},
+			NvidiaSMIPath:   DefaultOsqueryNvidiaSMIPath,
 		},
 		NvidiaToolOverwrites: nvidiacommon.ToolOverwrites{
 			InfinibandClassRootDir: options.InfinibandClassRootDir,

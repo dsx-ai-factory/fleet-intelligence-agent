@@ -84,6 +84,9 @@ type Config struct {
 	// Attestation controls the periodic attestation loop.
 	Attestation *AttestationConfig `json:"attestation,omitempty"`
 
+	// OsqueryExtension controls serving fleetint's GPU tables to a local osqueryd.
+	OsqueryExtension *OsqueryExtensionConfig `json:"osquery_extension,omitempty"`
+
 	// Health Exporter Configuration
 	HealthExporter *HealthExporterConfig `json:"health_exporter,omitempty"`
 }
@@ -116,6 +119,23 @@ type AttestationConfig struct {
 
 	// Interval is how often to run attestation.
 	Interval metav1.Duration `json:"interval"`
+}
+
+// OsqueryExtensionConfig holds configuration for fleetint's osquery extension, which
+// serves the fleetint_gpus, fleetint_gpu_health and fleetint_info tables to osqueryd.
+type OsqueryExtensionConfig struct {
+	// Enabled makes fleetint register its tables with osqueryd. Off by default.
+	Enabled bool `json:"enabled"`
+
+	// SocketPath is osqueryd's extension socket.
+	SocketPath string `json:"socket_path"`
+
+	// RefreshInterval is how often the GPU table is collected.
+	RefreshInterval metav1.Duration `json:"refresh_interval"`
+
+	// NvidiaSMIPath is the nvidia-smi binary used for the two part-number columns no
+	// NVML or DCGM API exposes. Empty skips nvidia-smi.
+	NvidiaSMIPath string `json:"nvidia_smi_path"`
 }
 
 // HealthExporterConfig holds configuration for the health data exporter
@@ -234,10 +254,7 @@ func (config *Config) Validate() error {
 		return fmt.Errorf("retention_period must be at least 1 minute, got %v", config.RetentionPeriod.Duration)
 	}
 
-	if err := validateLoopConfig("inventory", config.Inventory, MinInventoryInterval); err != nil {
-		return err
-	}
-	if err := validateLoopConfig("attestation", config.Attestation, MinAttestationInterval); err != nil {
+	if err := config.validateBackgroundLoops(); err != nil {
 		return err
 	}
 	// Validate health exporter configuration if present
@@ -357,6 +374,34 @@ func validateLoopConfig(name string, cfg interface {
 	}
 	if cfg.GetInterval() < minInterval {
 		return fmt.Errorf("%s.interval must be at least %v, got %v", name, minInterval, cfg.GetInterval())
+	}
+	return nil
+}
+
+// validateBackgroundLoops validates the inventory and attestation loops and the
+// osquery extension. It keeps Validate under the gocyclo limit.
+func (config *Config) validateBackgroundLoops() error {
+	if err := validateLoopConfig("inventory", config.Inventory, MinInventoryInterval); err != nil {
+		return err
+	}
+	if err := validateLoopConfig("attestation", config.Attestation, MinAttestationInterval); err != nil {
+		return err
+	}
+	return validateOsqueryExtensionConfig(config.OsqueryExtension)
+}
+
+func validateOsqueryExtensionConfig(cfg *OsqueryExtensionConfig) error {
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	if !filepath.IsAbs(cfg.SocketPath) {
+		return fmt.Errorf("osquery_extension.socket_path must be an absolute path, got %q", cfg.SocketPath)
+	}
+	if len(cfg.SocketPath) > MaxOsquerySocketPathLength {
+		return fmt.Errorf("osquery_extension.socket_path must be at most %d characters, got %d", MaxOsquerySocketPathLength, len(cfg.SocketPath))
+	}
+	if cfg.RefreshInterval.Duration < MinOsqueryExtensionRefreshInterval {
+		return fmt.Errorf("osquery_extension.refresh_interval must be at least %v, got %v", MinOsqueryExtensionRefreshInterval, cfg.RefreshInterval.Duration)
 	}
 	return nil
 }

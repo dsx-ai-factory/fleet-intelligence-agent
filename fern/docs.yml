@@ -34,6 +34,9 @@ navigation:
   - page: Configuration
     path: ../docs/configuration.md
     slug: configuration
+  - page: osquery Extension
+    path: ../docs/osquery-extension.md
+    slug: osquery-extension
   - page: DEB Installation
     path: ../docs/install-deb.md
     slug: install-deb
