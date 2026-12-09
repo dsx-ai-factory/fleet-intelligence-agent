@@ -135,6 +135,7 @@ podAnnotations:
   prometheus.io/scrape: "true"
   prometheus.io/path: "/metrics"
   prometheus.io/port: "15133"
+listenAddress: "0.0.0.0:15133"
 ```
 
 Apply the updated values using your existing Helm release configuration.
@@ -227,7 +228,7 @@ Verify that:
 
 1. Open Grafana.
 2. Navigate to **Dashboards → New → Import**.
-3. Upload `grafana/dashboards/fleet-intelligence-gpu.json`.
+3. Upload `grafana/dashboards/leet-intelligence-gpu-dashboard.json`.
 4. Select the configured Prometheus data source.
 5. Import the dashboard.
 6. Select the GPU variable to filter GPU-specific metrics.
