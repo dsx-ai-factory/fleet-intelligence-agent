@@ -1,0 +1,10 @@
+
+
+- job_name: fleet-intelligence-agent
+  scrape_interval: 30s
+  metrics_path: /metrics
+  static_configs:
+    - targets:
+        - fleet-intelligence-agent-metrics.fleet-intelligence.svc.cluster.local:15133
+
+
