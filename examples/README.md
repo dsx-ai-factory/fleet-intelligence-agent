@@ -1,4 +1,6 @@
-This example demonstrates end-to-end GPU observability using the agent's Prometheus metrics endpoint.
+# Fleet Intelligence Agent – Prometheus and Grafana Observability
+
+This example demonstrates end-to-end GPU observability using the Fleet Intelligence Agent's Prometheus metrics endpoint.
 
 ## What's Included
 
@@ -14,10 +16,13 @@ Organized into dedicated sections:
 
 ### 2. Prometheus Integration
 
-- Prometheus scrape configuration for the Fleet Intelligence Agent.
-- Uses the `/metrics` endpoint on port `15133`.
-- Kubernetes Service example for in-cluster discovery.
-- 30-second scrape interval.
+- Prometheus scrape configuration for Fleet Intelligence Agent pods.
+- Uses Kubernetes Pod Discovery (`role: pod`).
+- Discovers each DaemonSet agent pod independently.
+- Scrapes the `/metrics` endpoint on port `15133`.
+- Preserves pod, node, and namespace labels for target identification.
+- Uses a 30-second scrape interval.
+- Supports Helm `podAnnotations` for Prometheus discovery.
 
 ### 3. Prometheus Alert Rules
 
@@ -51,8 +56,15 @@ Includes rules for:
                      |
                      v
           Fleet Intelligence Agent
+             (DaemonSet Pods)
                      |
                /metrics :15133
+                     |
+                     v
+          Prometheus Kubernetes SD
+             (role: pod discovery)
+                     |
+             Individual Pod Targets
                      |
                      v
                 Prometheus
@@ -63,8 +75,11 @@ Includes rules for:
 ```
 
 **Port distinction:**
+
 - `5555`: DCGM HostEngine connection used by the agent.
 - `15133`: Fleet Intelligence Agent Prometheus metrics endpoint.
+
+Each agent pod is discovered and scraped using its own pod IP and metrics port. Prometheus does not rely on a load-balanced ClusterIP Service for metrics collection.
 
 ---
 
@@ -72,62 +87,98 @@ Includes rules for:
 
 ### Prerequisites
 
-- Kubernetes cluster with NVIDIA Fleet Intelligence Agent deployed.
+- Kubernetes cluster with NVIDIA Fleet Intelligence Agent deployed as a DaemonSet.
 - Prometheus installed in the cluster.
 - Grafana installed and connected to Prometheus.
+- Prometheus service account with permission to list and watch pods in the target namespace.
 - Agent metrics endpoint reachable from Prometheus.
 
-### Step 1: Expose the Agent Metrics Service
+### Step 1: Configure Agent Pod Annotations
 
-Create a Kubernetes Service:
+The Fleet Intelligence Helm chart supports `podAnnotations`.
+
+Add the following annotations to your Helm values:
 
 ```yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: fleet-intelligence-agent-metrics
-  namespace: fleet-intelligence
-spec:
-  type: ClusterIP
-  selector:
-    app.kubernetes.io/instance: fleet-intelligence-agent
-    app.kubernetes.io/name: fleet-intelligence-agent
-  ports:
-    - name: metrics
-      port: 15133
-      targetPort: 15133
-      protocol: TCP
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/path: "/metrics"
+  prometheus.io/port: "15133"
 ```
 
-Apply the configuration:
+Apply the updated values using your existing Helm release configuration.
+
+For example:
 
 ```bash
-kubectl apply -f fleet-agent-service.yaml
+helm upgrade fleet-intelligence-agent \
+  <chart-reference> \
+  -n fleet-intelligence \
+  -f values.yaml
 ```
 
-Verify the Service:
+These annotations are applied to the DaemonSet pod template and allow Prometheus to discover each agent pod independently.
 
-```bash
-kubectl get svc -n fleet-intelligence
-kubectl get endpoints -n fleet-intelligence
-```
+### Step 2: Configure Prometheus Pod Discovery
 
-### Step 2: Configure Prometheus Scraping
+Use the scrape configuration from:
 
-Add the following scrape configuration:
+`prometheus/fleet-intelligence-scrape.yml`
+
+The configuration discovers running pods in the `fleet-intelligence` namespace and selects pods annotated for scraping.
 
 ```yaml
 - job_name: fleet-intelligence-agent
   scrape_interval: 30s
+  scrape_timeout: 10s
   metrics_path: /metrics
-  static_configs:
-    - targets:
-        - fleet-intelligence-agent-metrics.fleet-intelligence.svc.cluster.local:15133
+
+  kubernetes_sd_configs:
+    - role: pod
+      namespaces:
+        names:
+          - fleet-intelligence
+
+  relabel_configs:
+    - source_labels:
+        - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+      action: keep
+      regex: "true"
+
+    - source_labels:
+        - __meta_kubernetes_pod_phase
+      action: keep
+      regex: Running
+
+    - source_labels:
+        - __meta_kubernetes_pod_annotation_prometheus_io_path
+      action: replace
+      target_label: __metrics_path__
+      regex: (.+)
+
+    - source_labels:
+        - __meta_kubernetes_pod_ip
+        - __meta_kubernetes_pod_annotation_prometheus_io_port
+      action: replace
+      target_label: __address__
+      regex: (.+);(\d+)
+      replacement: $1:$2
+
+    - source_labels: [__meta_kubernetes_namespace]
+      target_label: namespace
+
+    - source_labels: [__meta_kubernetes_pod_name]
+      target_label: pod
+
+    - source_labels: [__meta_kubernetes_pod_node_name]
+      target_label: node
 ```
 
 Apply the configuration using the appropriate Prometheus deployment or Helm configuration mechanism.
 
-### Step 3: Validate Prometheus Target
+**Important:** Prometheus Kubernetes service discovery requires API permissions to list and watch pods. Ensure the Prometheus service account has the required RBAC permissions.
+
+### Step 3: Validate Prometheus Targets
 
 Navigate to:
 
@@ -136,8 +187,10 @@ Navigate to:
 Verify that:
 
 - Job: `fleet-intelligence-agent`
-- Endpoint: Agent Service on port `15133`
-- Health: `UP`
+- Each running agent pod appears as an independent target.
+- Target address uses the individual pod IP and port `15133`.
+- Target health: `UP`.
+- Target labels include `pod`, `node`, and `namespace`.
 
 ### Step 4: Import Grafana Dashboard
 
@@ -162,15 +215,31 @@ External notification delivery is outside the scope of this example.
 
 ## Validation
 
-### Verify Agent Metrics
+### Verify Agent Pods and Annotations
 
 ```bash
-kubectl run metrics-test \
-  -n fleet-intelligence \
-  --image=curlimages/curl:8.12.1 \
-  --restart=Never \
-  --command -- sh -c \
-  'curl -fsS http://fleet-intelligence-agent-metrics:15133/metrics'
+kubectl get pods -n fleet-intelligence -o wide
+```
+
+Verify the Prometheus annotations:
+
+```bash
+kubectl get pods -n fleet-intelligence \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.prometheus\.io/scrape}{" "}{.metadata.annotations.prometheus\.io/port}{"\n"}{end}'
+```
+
+### Verify Agent Metrics
+
+Retrieve an agent pod IP:
+
+```bash
+kubectl get pods -n fleet-intelligence -o wide
+```
+
+From a test pod in the same cluster, query the individual agent pod IP:
+
+```bash
+curl -fsS http://<agent-pod-ip>:15133/metrics
 ```
 
 ### Verify GPU Metrics in Prometheus
@@ -193,12 +262,31 @@ dcgm_fi_dev_power_usage
 dcgm_fi_dev_fb_used_percent * 100
 ```
 
+### Verify Per-Agent Target Identity
+
+In Prometheus, open:
+
+`http://<prometheus-address>:9090/targets`
+
+Check that each agent pod appears separately under the `fleet-intelligence-agent` job.
+
+You can also inspect the discovered targets using:
+
+```promql
+up{job="fleet-intelligence-agent"}
+```
+
+The `pod`, `node`, and `namespace` labels should distinguish individual agent targets.
+
 ### Validation Checklist
 
-- [ ] Agent pod is running.
+- [ ] Agent DaemonSet pods are running.
+- [ ] Prometheus scrape annotations are present on agent pods.
 - [ ] Metrics endpoint returns Prometheus exposition data.
-- [ ] Kubernetes Service has valid endpoints.
-- [ ] Prometheus target reports `UP`.
+- [ ] Prometheus service account has the required pod discovery permissions.
+- [ ] Each agent pod is discovered as an independent target.
+- [ ] Target addresses use individual pod IPs and port `15133`.
+- [ ] Prometheus targets report `UP`.
 - [ ] GPU metrics return expected series.
 - [ ] Grafana data source connectivity succeeds.
 - [ ] Dashboard imports successfully.
@@ -209,33 +297,63 @@ dcgm_fi_dev_fb_used_percent * 100
 
 ## Troubleshooting
 
-### 1. Prometheus Target Is DOWN
+### 1. Prometheus Does Not Discover Agent Pods
 
 **Possible causes:**
-- Incorrect Service selector.
+
+- Missing Prometheus scrape annotations.
+- Incorrect namespace in Kubernetes service discovery.
+- Insufficient Prometheus RBAC permissions.
+- Agent pods are not in the Running phase.
+
+**Troubleshooting:**
+
+```bash
+kubectl get pods -n fleet-intelligence --show-labels
+
+kubectl get pods -n fleet-intelligence \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.prometheus\.io/scrape}{"\n"}{end}'
+```
+
+Check Prometheus service account permissions:
+
+```bash
+kubectl auth can-i list pods \
+  --as=system:serviceaccount:monitoring:prometheus \
+  -n fleet-intelligence
+
+kubectl auth can-i watch pods \
+  --as=system:serviceaccount:monitoring:prometheus \
+  -n fleet-intelligence
+```
+
+Adjust the service account name and namespace to match your Prometheus installation.
+
+### 2. Prometheus Target Is DOWN
+
+**Possible causes:**
+
 - Agent listening only on `127.0.0.1`.
-- Incorrect target port.
-- Network connectivity or DNS issues.
+- Incorrect metrics port annotation.
+- Pod IP is not reachable from Prometheus.
+- Agent pod is restarting or unhealthy.
 
 **Troubleshooting:**
 
 ```bash
 kubectl get pods -n fleet-intelligence -o wide
 
-kubectl get svc -n fleet-intelligence
-
-kubectl get endpoints -n fleet-intelligence
-
 kubectl logs -n fleet-intelligence \
   -l app.kubernetes.io/name=fleet-intelligence-agent \
   --tail=100
 ```
 
-Verify that the agent listens on `0.0.0.0:15133` and that the Service forwards traffic to port `15133`.
+Verify that the agent listens on port `15133` on an address reachable from Prometheus.
 
-### 2. Metrics Endpoint Returns No GPU Metrics
+### 3. Metrics Endpoint Returns No GPU Metrics
 
 **Possible causes:**
+
 - DCGM HostEngine is unavailable.
 - Incorrect DCGM connection configuration.
 - Unsupported DCGM fields.
@@ -251,9 +369,10 @@ kubectl logs -n fleet-intelligence \
 
 Verify DCGM HostEngine connectivity and inspect the agent logs for unsupported fields or initialization errors.
 
-### 3. Prometheus Target Is UP but Queries Return No Data
+### 4. Prometheus Target Is UP but Queries Return No Data
 
 **Possible causes:**
+
 - Incorrect metric names.
 - Incorrect label selectors.
 - Metric unavailable on the current hardware.
@@ -269,9 +388,10 @@ dcgm_fi_dev_gpu_util
 
 Inspect the live `/metrics` output to verify metric names and labels before adding filters.
 
-### 4. Grafana Dashboard Panels Are Empty
+### 5. Grafana Dashboard Panels Are Empty
 
 **Possible causes:**
+
 - Incorrect Prometheus data source.
 - Dashboard imported with the wrong data source mapping.
 - GPU variable filtering out available series.
@@ -284,7 +404,7 @@ Inspect the live `/metrics` output to verify metric names and labels before addi
 4. Set the GPU variable to `All`.
 5. Verify the dashboard time range.
 
-### 5. GPU Utilization or Memory Shows Zero
+### 6. GPU Utilization or Memory Shows Zero
 
 A zero value can be expected when the GPU is idle.
 
@@ -292,13 +412,13 @@ Verify other metrics such as GPU temperature, power consumption, and total frame
 
 If GPU metrics are missing entirely, investigate the scrape target and agent/DCGM connectivity.
 
-### 6. GPU Profiling or ECC Metrics Are Missing
+### 7. GPU Profiling or ECC Metrics Are Missing
 
 Some DCGM metrics depend on GPU model, driver version, DCGM version, and hardware support.
 
 Verify the exact metric in the live exporter output before assuming that the dashboard or agent is malfunctioning.
 
-### 7. GPU Power Values Look Unexpected
+### 8. GPU Power Values Look Unexpected
 
 Compare:
 
@@ -317,25 +437,18 @@ Inspect the raw series, labels, and units. Check for duplicate series before agg
 ## Acceptance Criteria
 
 - [x] Grafana dashboard JSON provided.
-- [x] Prometheus scrape example uses the documented metrics endpoint and port.
+- [x] Prometheus scrape example uses Kubernetes Pod Discovery.
+- [x] Individual agent pods are discovered using their pod IP and metrics port.
+- [x] Prometheus target labels preserve pod, node, and namespace identity.
+- [x] Helm `podAnnotations` support is used for scrape discovery.
 - [x] Dashboard queries use metric names and labels verified against exporter output.
 - [x] Setup instructions documented.
 - [x] Troubleshooting steps documented.
 - [x] Relevant validation steps documented.
 - [x] Prometheus alert rules included.
 
-<img width="1650" height="772" alt="panel" src="https://github.com/user-attachments/assets/540cd0af-3b8b-4908-a15f-269d3718075f" />
-<img width="1668" height="842" alt="panel"" src="https://github.com/user-attachments/assets/e2875ac4-9db7-406a-9390-18b3ae29a012" />
-<img width="1670" height="917" alt="panel" src="https://github.com/user-attachments/assets/a4a8222e-61b5-4e11-9291-a83efbd17fcd" />
-<img width="1664" height="759" alt="panel" src="https://github.com/user-attachments/assets/21074792-6e2d-4f6b-b63a-90564a460bff" />
-<img width="1913" height="938" alt="panel" src="https://github.com/user-attachments/assets/3201d079-49ef-40ed-8417-f7a33f8619b7" />
-<img width="625" height="396" alt="panel" src="https://github.com/user-attachments/assets/624fef40-7871-4bb4-9ff5-c16da83b66bc" />
-<img width="1118" height="772" alt="panel" src="https://github.com/user-attachments/assets/a3ea6f06-4a41-41a2-8467-5015e2017ef5" />
-
-
-
 ## Scope Notes
 
 Alert notification delivery through external integrations such as Slack, Webex, or email is intentionally excluded.
 
-This contribution focuses on metrics collection, GPU observability, visualization, and Prometheus rule-based alert evaluation.
+This contribution focuses on metrics collection, GPU observability, visualization, per-agent Prometheus target discovery, and Prometheus rule-based alert evaluation.
