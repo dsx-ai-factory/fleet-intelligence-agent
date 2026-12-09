@@ -324,13 +324,13 @@ Inspect the raw series, labels, and units. Check for duplicate series before agg
 - [x] Relevant validation steps documented.
 - [x] Prometheus alert rules included.
 
-<img width="1650" height="772" alt="Screenshot 2026-12-06 at 11 39 06 AM" src="https://github.com/user-attachments/assets/540cd0af-3b8b-4908-a15f-269d3718075f" />
-<img width="1668" height="842" alt="Screenshot 2026-12-06 at 11 39 46 AM" src="https://github.com/user-attachments/assets/e2875ac4-9db7-406a-9390-18b3ae29a012" />
-<img width="1670" height="917" alt="Screenshot 2026-12-06 at 11 48 23 AM" src="https://github.com/user-attachments/assets/a4a8222e-61b5-4e11-9291-a83efbd17fcd" />
-<img width="1664" height="759" alt="Screenshot 2026-12-06 at 11 48 35 AM" src="https://github.com/user-attachments/assets/21074792-6e2d-4f6b-b63a-90564a460bff" />
-<img width="1913" height="938" alt="Screenshot 2026-12-06 at 11 49 09 AM" src="https://github.com/user-attachments/assets/3201d079-49ef-40ed-8417-f7a33f8619b7" />
-<img width="625" height="396" alt="Screenshot 2026-12-06 at 11 49 34 AM" src="https://github.com/user-attachments/assets/624fef40-7871-4bb4-9ff5-c16da83b66bc" />
-<img width="1118" height="772" alt="Screenshot 2026-12-06 at 11 34 15 AM" src="https://github.com/user-attachments/assets/a3ea6f06-4a41-41a2-8467-5015e2017ef5" />
+<img width="1650" height="772" alt="panel" src="https://github.com/user-attachments/assets/540cd0af-3b8b-4908-a15f-269d3718075f" />
+<img width="1668" height="842" alt="panel"" src="https://github.com/user-attachments/assets/e2875ac4-9db7-406a-9390-18b3ae29a012" />
+<img width="1670" height="917" alt="panel" src="https://github.com/user-attachments/assets/a4a8222e-61b5-4e11-9291-a83efbd17fcd" />
+<img width="1664" height="759" alt="panel" src="https://github.com/user-attachments/assets/21074792-6e2d-4f6b-b63a-90564a460bff" />
+<img width="1913" height="938" alt="panel" src="https://github.com/user-attachments/assets/3201d079-49ef-40ed-8417-f7a33f8619b7" />
+<img width="625" height="396" alt="panel" src="https://github.com/user-attachments/assets/624fef40-7871-4bb4-9ff5-c16da83b66bc" />
+<img width="1118" height="772" alt="panel" src="https://github.com/user-attachments/assets/a3ea6f06-4a41-41a2-8467-5015e2017ef5" />
 
 
 
