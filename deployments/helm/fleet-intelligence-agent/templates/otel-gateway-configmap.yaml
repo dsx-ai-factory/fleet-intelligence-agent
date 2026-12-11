@@ -72,6 +72,10 @@ data:
         metrics_endpoint: ${env:BACKEND_ENDPOINT}/metrics
         logs_endpoint: ${env:BACKEND_ENDPOINT}/logs
         compression: none
+        # Gateway-capable agents upload inventory directly. Suppress legacy
+        # inventory writes synthesized from their metrics and logs.
+        headers:
+          X-Agent-Mode: direct-inventory-write
         auth:
           authenticator: sakauth
         retry_on_failure:

@@ -46,6 +46,7 @@ const collectorIntegrationEnv = "FLEETINT_OTELCOL_INTEGRATION"
 type backendRequest struct {
 	authorization string
 	actorID       string
+	agentMode     string
 	contentType   string
 	metrics       pmetric.Metrics
 	logs          plog.Logs
@@ -84,6 +85,7 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 			metricRequests <- backendRequest{
 				authorization: r.Header.Get("Authorization"),
 				actorID:       r.Header.Get("Nv-Actor-Id"),
+				agentMode:     r.Header.Get("X-Agent-Mode"),
 				contentType:   r.Header.Get("Content-Type"),
 				metrics:       request.Metrics(),
 				err:           readErr,
@@ -108,6 +110,7 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 			logRequests <- backendRequest{
 				authorization: r.Header.Get("Authorization"),
 				actorID:       r.Header.Get("Nv-Actor-Id"),
+				agentMode:     r.Header.Get("X-Agent-Mode"),
 				contentType:   r.Header.Get("Content-Type"),
 				logs:          request.Logs(),
 				err:           readErr,
@@ -169,6 +172,8 @@ exporters:
     metrics_endpoint: %[1]s/metrics
     logs_endpoint: %[1]s/logs
     compression: none
+    headers:
+      X-Agent-Mode: direct-inventory-write
     tls:
       ca_file: %[4]s
     auth:
@@ -251,6 +256,7 @@ service:
 	select {
 	case backendRequest := <-metricRequests:
 		require.NoError(t, backendRequest.err)
+		require.Equal(t, "direct-inventory-write", backendRequest.agentMode)
 		require.Equal(t, "Bearer "+jwt, backendRequest.authorization)
 		require.Empty(t, backendRequest.actorID, "gateway must not set Nv-Actor-Id; Envoy injects it from the verified JWT")
 		require.Equal(t, "application/x-protobuf", backendRequest.contentType)
@@ -280,6 +286,7 @@ service:
 	select {
 	case backendRequest := <-logRequests:
 		require.NoError(t, backendRequest.err)
+		require.Equal(t, "direct-inventory-write", backendRequest.agentMode)
 		require.Equal(t, "Bearer "+jwt, backendRequest.authorization)
 		require.Empty(t, backendRequest.actorID, "gateway must not set Nv-Actor-Id; Envoy injects it from the verified JWT")
 		require.Equal(t, "application/x-protobuf", backendRequest.contentType)
