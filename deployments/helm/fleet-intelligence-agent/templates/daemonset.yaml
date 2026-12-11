@@ -207,7 +207,7 @@ spec:
                   fieldPath: spec.nodeName
             - name: IS_RUNTIME_K8S
               value: "true"
-            {{- if .Values.otelGateway.enabled }}
+            {{- if and (include "fleet-intelligence-agent.gatewayEnabled" .) (not (default "" .Values.env.FLEETINT_COLLECTOR_ENDPOINT)) }}
             - name: FLEETINT_COLLECTOR_ENDPOINT
               value: {{ printf "http://%s-otel-gateway:%d" (include "fleet-intelligence-agent.fullname" .) (int .Values.otelGateway.service.port) | quote }}
             {{- end }}

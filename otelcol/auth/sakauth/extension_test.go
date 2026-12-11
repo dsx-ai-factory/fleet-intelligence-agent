@@ -23,6 +23,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +107,43 @@ func TestWhitespaceOnlyEnrollmentTokenIsRejected(t *testing.T) {
 		_, err := newSAKAuthExtension(cfg)
 		require.EqualError(t, err, "sakauth: sak_token is required")
 	}
+}
+
+func TestEnrollmentReadsRotatedTokenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(path, []byte(" first-token\n"), 0600))
+	seen := make(chan string, 2)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{"jwtAssertion":"jwt"}`)
+	}))
+	defer server.Close()
+	ext, err := newSAKAuthExtension(&Config{EnrollEndpoint: server.URL, SAKTokenFile: path})
+	require.NoError(t, err)
+	ext.client = server.Client()
+	require.NoError(t, ext.Start(context.Background(), nil))
+	require.Equal(t, "Bearer first-token", <-seen)
+
+	// Kubernetes projects a new Secret by atomically switching symlinks; reopening
+	// the path for every enrollment must also handle an atomic replacement.
+	replacement := path + ".new"
+	require.NoError(t, os.WriteFile(replacement, []byte("second-token"), 0600))
+	require.NoError(t, os.Rename(replacement, path))
+	_, err = ext.refreshJWT(context.Background(), "jwt")
+	require.NoError(t, err)
+	require.Equal(t, "Bearer second-token", <-seen)
+
+	require.NoError(t, os.WriteFile(path, []byte("  \n"), 0600))
+	_, err = ext.performEnrollment(context.Background())
+	require.ErrorContains(t, err, "token file is empty")
+	require.NoError(t, os.Remove(path))
+	_, err = ext.performEnrollment(context.Background())
+	require.ErrorContains(t, err, "cannot open token file")
+}
+
+func TestConfigRejectsMultipleTokenSources(t *testing.T) {
+	cfg := &Config{EnrollEndpoint: "https://example.com/enroll", SAKToken: "token", SAKTokenFile: "/tmp/token"}
+	require.ErrorContains(t, cfg.Validate(), "only one")
 }
 
 func TestEnrollmentTrimsOnlySurroundingTokenWhitespace(t *testing.T) {

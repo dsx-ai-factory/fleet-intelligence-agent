@@ -236,7 +236,7 @@ func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.Healt
 		return nil
 	}
 
-	if e.options.config.AuthToken == "" {
+	if e.options.config.AuthToken == "" && strings.TrimRight(e.options.config.CollectorEndpoint, "/") == "" {
 		log.Logger.Warnw("No auth token configured, exporting without authentication")
 	}
 

@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if .Values.otelGateway.enabled }}
-{{- if and (not .Values.otelGateway.enroll.sakToken) (not .Values.otelGateway.enroll.existingSecret) }}
+{{- if (include "fleet-intelligence-agent.gatewayEnabled" .) }}
+{{- if and (not .Values.otelGateway.enroll.sakToken) (not .Values.otelGateway.enroll.existingSecret) (not .Values.enroll.tokenSecretName) (not .Values.enroll.tokenValue) }}
 {{- fail "otelGateway.enroll.sakToken or otelGateway.enroll.existingSecret is required when otelGateway.enabled=true" }}
 {{- end }}
 apiVersion: apps/v1
@@ -45,11 +45,11 @@ spec:
       annotations:
         # Force pod restart when the collector config changes.
         checksum/config: {{ include (print $.Template.BasePath "/otel-gateway-configmap.yaml") . | sha256sum }}
-        {{- if not .Values.otelGateway.enroll.existingSecret }}
+        {{- if and (not .Values.otelGateway.enroll.existingSecret) (or .Values.otelGateway.enroll.sakToken (not .Values.enroll.tokenSecretName)) }}
         checksum/sak-secret: {{ include (print $.Template.BasePath "/otel-gateway-secret.yaml") . | sha256sum }}
         {{- end }}
         {{- $podAnnotations := omit (.Values.otelGateway.podAnnotations | default dict) "checksum/config" }}
-        {{- if not .Values.otelGateway.enroll.existingSecret }}
+        {{- if and (not .Values.otelGateway.enroll.existingSecret) (or .Values.otelGateway.enroll.sakToken (not .Values.enroll.tokenSecretName)) }}
         {{- $podAnnotations = omit $podAnnotations "checksum/sak-secret" }}
         {{- end }}
         {{- with $podAnnotations }}
@@ -87,14 +87,9 @@ spec:
             - --config=/etc/otelcol/config.yaml
           env:
             - name: BACKEND_ENDPOINT
-              value: {{ required "otelGateway.backendEndpoint is required when otelGateway.enabled=true" .Values.otelGateway.backendEndpoint | trimSuffix "/" | quote }}
+              value: {{ if .Values.otelGateway.backendEndpoint }}{{ .Values.otelGateway.backendEndpoint | trimSuffix "/" | quote }}{{ else }}{{ printf "%s/api/v1/health" (include "fleet-intelligence-agent.backendOrigin" .) | quote }}{{ end }}
             - name: ENROLL_ENDPOINT
-              value: {{ required "otelGateway.enroll.endpoint is required when otelGateway.enabled=true" .Values.otelGateway.enroll.endpoint | quote }}
-            - name: SAK_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.otelGateway.enroll.existingSecret | default (printf "%s-otel-gateway-sak" (include "fleet-intelligence-agent.fullname" .)) }}
-                  key: sak-token
+              value: {{ if .Values.otelGateway.enroll.endpoint }}{{ .Values.otelGateway.enroll.endpoint | quote }}{{ else }}{{ printf "%s/v1/agent/enroll" (include "fleet-intelligence-agent.backendOrigin" .) | quote }}{{ end }}
           ports:
             - name: otlp-http
               containerPort: {{ .Values.otelGateway.service.port }}
@@ -123,10 +118,37 @@ spec:
           resources:
             {{- toYaml .Values.otelGateway.resources | nindent 12 }}
           volumeMounts:
+            - name: gateway-token
+              mountPath: /var/run/fleetint-gateway-token
+              readOnly: true
             - name: config
               mountPath: /etc/otelcol
               readOnly: true
       volumes:
+        - name: gateway-token
+          secret:
+            {{- if .Values.otelGateway.enroll.existingSecret }}
+            secretName: {{ .Values.otelGateway.enroll.existingSecret | quote }}
+            {{- $key := "sak-token" }}
+            items:
+              - key: {{ $key }}
+                path: token
+            {{- else if .Values.otelGateway.enroll.sakToken }}
+            secretName: {{ printf "%s-otel-gateway-sak" (include "fleet-intelligence-agent.fullname" .) }}
+            items:
+              - key: sak-token
+                path: token
+            {{- else if .Values.enroll.tokenSecretName }}
+            secretName: {{ .Values.enroll.tokenSecretName | quote }}
+            items:
+              - key: {{ .Values.enroll.tokenSecretKey | quote }}
+                path: token
+            {{- else }}
+            secretName: {{ printf "%s-otel-gateway-sak" (include "fleet-intelligence-agent.fullname" .) }}
+            items:
+              - key: sak-token
+                path: token
+            {{- end }}
         - name: config
           configMap:
             name: {{ include "fleet-intelligence-agent.fullname" . }}-otel-gateway

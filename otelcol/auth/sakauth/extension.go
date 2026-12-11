@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -156,11 +157,34 @@ func (e *sakAuthExtension) refreshJWT(ctx context.Context, staleJWT string) (str
 // performEnrollment calls the backend enrollment endpoint with the SAK token
 // and returns the JWT from the response.
 func (e *sakAuthExtension) performEnrollment(ctx context.Context) (string, error) {
+	token := strings.TrimSpace(string(e.cfg.SAKToken))
+	if e.cfg.SAKTokenFile != "" {
+		file, err := os.Open(e.cfg.SAKTokenFile)
+		if err != nil {
+			return "", fmt.Errorf("sakauth: cannot open token file: %w", err)
+		}
+		const maxTokenSize = 1 << 20
+		data, readErr := io.ReadAll(io.LimitReader(file, maxTokenSize+1))
+		closeErr := file.Close()
+		if readErr != nil {
+			return "", fmt.Errorf("sakauth: cannot read token file: %w", readErr)
+		}
+		if closeErr != nil {
+			return "", fmt.Errorf("sakauth: cannot close token file: %w", closeErr)
+		}
+		if len(data) > maxTokenSize {
+			return "", fmt.Errorf("sakauth: token file exceeds maximum size")
+		}
+		token = strings.TrimSpace(string(data))
+		if token == "" {
+			return "", fmt.Errorf("sakauth: token file is empty")
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.cfg.EnrollEndpoint, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to build enrollment request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(e.cfg.SAKToken)))
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", "fleetint-otelcol")
 
 	resp, err := e.client.Do(req)
