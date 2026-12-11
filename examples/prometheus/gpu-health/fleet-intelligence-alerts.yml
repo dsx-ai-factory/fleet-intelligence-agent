@@ -1,0 +1,111 @@
+groups:
+  - name: fleet-intelligence-gpu-health
+    interval: 30s
+    rules:
+      - alert: FleetIntelligenceAgentDown
+        expr: up{job="fleet-intelligence-agent"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: fleet-intelligence-agent
+        annotations:
+          summary: "Fleet Intelligence Agent target is unavailable"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for 2 minutes."
+
+      - alert: GPUHighTemperature
+        expr: dcgm_fi_dev_gpu_temp > 80
+        for: 5m
+        labels:
+          severity: warning
+          component: gpu
+        annotations:
+          summary: "GPU temperature is high"
+          description: "GPU {{ $labels.gpu }} temperature has exceeded 80 C for 5 minutes."
+
+      - alert: GPUCriticalTemperature
+        expr: dcgm_fi_dev_gpu_temp > 85
+        for: 2m
+        labels:
+          severity: critical
+          component: gpu
+        annotations:
+          summary: "GPU temperature is critical"
+          description: "GPU {{ $labels.gpu }} temperature has exceeded 85 C for 2 minutes."
+
+      - alert: GPUMemoryPressure
+        expr: dcgm_fi_dev_fb_used_percent * 100 > 90
+        for: 5m
+        labels:
+          severity: warning
+          component: gpu-memory
+        annotations:
+          summary: "GPU framebuffer memory pressure"
+          description: "GPU {{ $labels.gpu }} framebuffer memory usage is above 90% for 5 minutes."
+
+      - alert: GPUMemoryCritical
+        expr: dcgm_fi_dev_fb_used_percent * 100 > 95
+        for: 2m
+        labels:
+          severity: critical
+          component: gpu-memory
+        annotations:
+          summary: "GPU framebuffer memory critically high"
+          description: "GPU {{ $labels.gpu }} framebuffer memory usage is above 95% for 2 minutes."
+
+      - alert: GPUPowerNearLimit
+        expr: (dcgm_fi_dev_power_usage / dcgm_fi_dev_enforced_power_limit) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+          component: gpu-power
+        annotations:
+          summary: "GPU power draw is near its enforced limit"
+          description: "GPU {{ $labels.gpu }} power draw is above 90% of its enforced power limit."
+
+      - alert: GPUDoubleBitECCError
+        expr: increase(dcgm_fi_dev_ecc_dbe_agg_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: gpu-reliability
+        annotations:
+          summary: "New double-bit ECC error detected"
+          description: "GPU {{ $labels.gpu }} reported an increase in aggregate double-bit ECC errors over 10 minutes."
+
+      - alert: GPUPCIeReplayErrors
+        expr: increase(dcgm_fi_dev_pcie_replay_counter[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: gpu-reliability
+        annotations:
+          summary: "GPU PCIe replay counter increased"
+          description: "GPU {{ $labels.gpu }} PCIe replay counter increased over 10 minutes."
+
+      - alert: FleetIntelligenceAgentMissingFromDiscovery
+        expr: |
+          kube_daemonset_status_desired_number_scheduled{
+            namespace="fleet-intelligence",
+            daemonset="fleet-intelligence-agent"
+          }
+          >
+          on (namespace)
+          (
+            count by (namespace) (
+              up{job="fleet-intelligence-agent"}
+            )
+            or on (namespace)
+            (
+              0 * kube_daemonset_status_desired_number_scheduled{
+                namespace="fleet-intelligence",
+                daemonset="fleet-intelligence-agent"
+              }
+            )
+          )
+        for: 2m
+        labels:
+          severity: critical
+          component: fleet-intelligence-agent
+        annotations:
+          summary: "Fleet Intelligence Agent missing from discovery"
+          description: "The DaemonSet expects {{ $value }} scheduled agent pods, but Prometheus discovers fewer targets."
