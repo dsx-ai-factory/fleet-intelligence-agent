@@ -93,7 +93,7 @@ fabricManagerLog:
 # when scheduler hooks create GPU UUID filenames.
 workloadAttribution: {}
 
-# Agent enrollment remains independent of the optional telemetry gateway.
+# Agent enrollment remains independent of the telemetry gateway.
 # Enrollment is still required for backend inventory and attestation workflows.
 # Requires enroll.endpoint and either enroll.tokenValue or enroll.tokenSecretName.
 enroll:
@@ -164,7 +164,9 @@ serviceAccount:
 #   - The gateway authenticates outbound requests to the backend via its JWT.
 #   - Agent identity flows through OTLP resource attributes (machine.id, GPU UUIDs).
 otelGateway:
-  enabled: false
+  # Omit to enable automatically when agent enrollment is configured.
+  # Set explicitly to false to use direct telemetry export.
+  enabled: null
 
   image:
     repository: nvcr.io/nvidia/fleet-intelligence/otel-gateway
@@ -180,8 +182,8 @@ otelGateway:
   # Merged with the chart's checksum/* annotations.
   podAnnotations: {}
 
-  # Enrollment credentials for gateway→backend authentication.
-  # The gateway is the only component that holds these; agents never see them.
+  # Enrollment credentials for gateway→backend authentication. When omitted,
+  # the gateway reuses the agent enrollment endpoint and token/Secret.
   enroll:
     # endpoint is the backend enrollment URL.
     # Example: https://data.fleet-intelligence.nvidia.com

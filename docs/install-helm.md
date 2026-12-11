@@ -54,6 +54,33 @@ your values file. This omits the volume and its mount. By default, the
 read-only mount uses a `FileOrCreate` host path, which can create the log file
 if it is missing on the host.
 
+When automatic enrollment is enabled, the chart also deploys an OpenTelemetry
+gateway by default. It reuses `enroll.endpoint` and the enrollment token Secret
+for gateway authentication; agents send metrics and logs through the gateway.
+The gateway needs network access to the backend. Its in-cluster OTLP receiver is
+unauthenticated, so use a CNI that enforces the chart's NetworkPolicy.
+
+Set `otelGateway.enabled=false` to keep direct telemetry export. When enrollment
+is disabled and the gateway is not explicitly enabled, direct export remains the
+default. Existing saved values that explicitly set `otelGateway.enabled=false`
+continue to opt out on upgrade. To enable the gateway for an existing deployment,
+remove that saved override and supply the enrollment endpoint and token Secret,
+or explicitly configure the gateway. Existing agent enrollment, inventory, and
+attestation remain independent of the gateway.
+
+If `env.FLEETINT_COLLECTOR_ENDPOINT` is set to a non-empty value, the agent
+continues to use that endpoint even when the chart deploys its gateway. Remove
+that override to route the agent through the chart-managed gateway.
+
+The gateway reads its token from a mounted Secret file each time it enrolls.
+For an externally managed Secret, Kubernetes projects updates asynchronously;
+allow time for the new value to reach all gateway pods before revoking the old
+token. No gateway restart is required. Existing JWTs can remain in use until
+re-enrollment is needed, so a Secret update alone does not verify the new token.
+For a chart-managed Secret, a Helm upgrade that changes the token rolls the pods.
+Use the gateway image version associated with the chart: older images do not
+support the file-based token configuration.
+
 For an existing GHCR installation, keep the same release name and namespace.
 Replace saved image repository or version overrides with the NGC references
 for your selected release, while preserving enrollment settings and agent

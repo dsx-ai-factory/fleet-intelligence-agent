@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if and .Values.otelGateway.enabled .Values.otelGateway.podDisruptionBudget.enabled }}
+{{- if and (include "fleet-intelligence-agent.gatewayEnabled" .) .Values.otelGateway.podDisruptionBudget.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

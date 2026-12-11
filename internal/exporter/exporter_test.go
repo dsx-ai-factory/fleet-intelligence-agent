@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/NVIDIA/fleet-intelligence-sdk/components"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/eventstore"
+	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 	pkgmetadata "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metadata"
 	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
 
@@ -750,6 +752,42 @@ func TestExportToHTTP(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+}
+
+func TestExportToHTTPMissingAuthWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		collectorEndpoint string
+		token             string
+		wantWarning       bool
+	}{
+		{name: "direct without token", wantWarning: true},
+		{name: "direct with token", token: "token"},
+		{name: "gateway without token", collectorEndpoint: "http://gateway:4318"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "agent.log")
+			cfg := log.DefaultLoggerConfig()
+			cfg.OutputPaths = []string{logFile}
+			oldLogger := log.Logger
+			log.Logger = log.CreateLoggerWithConfig(cfg)
+			t.Cleanup(func() { log.Logger = oldLogger })
+
+			mockWriter := &MockHTTPWriter{}
+			mockWriter.On("Send", mock.Anything, mock.Anything, "http://endpoint/metrics", "", 0, tc.token).Return("", nil).Once()
+			exporter := &healthExporter{
+				options: &exporterOptions{config: &config.HealthExporterConfig{
+					MetricsEndpoint: "http://endpoint/metrics", CollectorEndpoint: tc.collectorEndpoint, AuthToken: tc.token,
+				}},
+				httpWriter: mockWriter,
+			}
+			require.NoError(t, exporter.exportToHTTP(context.Background(), &collector.HealthData{}))
+			mockWriter.AssertExpectations(t)
+			output, err := os.ReadFile(logFile)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantWarning, strings.Contains(string(output), "No auth token configured"))
+		})
+	}
 }
 
 // TestExportNow tests the ExportNow function

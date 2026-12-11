@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if and .Values.otelGateway.enabled .Values.otelGateway.networkPolicy.enabled }}
+{{- if and (include "fleet-intelligence-agent.gatewayEnabled" .) .Values.otelGateway.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
