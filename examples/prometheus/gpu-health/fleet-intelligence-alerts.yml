@@ -81,3 +81,31 @@ groups:
         annotations:
           summary: "GPU PCIe replay counter increased"
           description: "GPU {{ $labels.gpu }} PCIe replay counter increased over 10 minutes."
+
+      - alert: FleetIntelligenceAgentMissingFromDiscovery
+        expr: |
+          kube_daemonset_status_desired_number_scheduled{
+            namespace="fleet-intelligence",
+            daemonset="fleet-intelligence-agent"
+          }
+          >
+          on (namespace)
+          (
+            count by (namespace) (
+              up{job="fleet-intelligence-agent"}
+            )
+            or on (namespace)
+            (
+              0 * kube_daemonset_status_desired_number_scheduled{
+                namespace="fleet-intelligence",
+                daemonset="fleet-intelligence-agent"
+              }
+            )
+          )
+        for: 2m
+        labels:
+          severity: critical
+          component: fleet-intelligence-agent
+        annotations:
+          summary: "Fleet Intelligence Agent missing from discovery"
+          description: "The DaemonSet expects {{ $value }} scheduled agent pods, but Prometheus discovers fewer targets."
