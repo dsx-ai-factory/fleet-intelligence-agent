@@ -27,6 +27,24 @@ app.kubernetes.io/name: {{ include "fleet-intelligence-agent.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* An explicit boolean wins; automatic mode follows agent enrollment. */}}
+{{- define "fleet-intelligence-agent.gatewayEnabled" -}}
+{{- if kindIs "bool" .Values.otelGateway.enabled -}}
+{{- if .Values.otelGateway.enabled }}true{{ end -}}
+{{- else if .Values.enroll.enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* Agent enrollment accepts legacy URL paths, which it normalizes to the origin. */}}
+{{- define "fleet-intelligence-agent.backendOrigin" -}}
+{{- $url := urlParse (required "enroll.endpoint is required for automatic gateway configuration" .Values.enroll.endpoint) -}}
+{{- if or (ne $url.scheme "https") (empty $url.host) (not (empty $url.userinfo)) (not (empty $url.query)) (not (empty $url.fragment)) -}}
+{{- fail "enroll.endpoint must be an absolute HTTPS URL without credentials, query or fragment" -}}
+{{- end -}}
+{{- printf "%s://%s" $url.scheme $url.host -}}
+{{- end -}}
+
 {{/*
 Renders labels or annotations from a list of chart-managed YAML strings and
 user maps. Chart-managed keys win; later maps win over earlier ones; null drops

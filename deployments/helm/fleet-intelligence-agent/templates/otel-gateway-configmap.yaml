@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if .Values.otelGateway.enabled }}
+{{- if (include "fleet-intelligence-agent.gatewayEnabled" .) }}
 {{- /*
 memory_limiter is configured by percentage, and the collector derives the
 percentage from the container's cgroup memory limit, falling back to total node
@@ -44,7 +44,7 @@ data:
       # from it, so the gateway does not set that header itself.
       sakauth:
         enroll_endpoint: ${env:ENROLL_ENDPOINT}
-        sak_token: ${env:SAK_TOKEN}
+        sak_token_file: /var/run/fleetint-gateway-token/token
       health_check:
         endpoint: 0.0.0.0:13133
 

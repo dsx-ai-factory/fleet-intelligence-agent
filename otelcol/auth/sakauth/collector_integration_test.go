@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,6 +65,8 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 	require.False(t, info.IsDir())
 
 	jwt := testJWT(t, "integration-customer")
+	rotatedJWT := testJWT(t, "integration-customer-rotated")
+	var rejectInitialJWT atomic.Bool
 	enrollmentRequests := make(chan backendRequest, 1)
 	metricRequests := make(chan backendRequest, 1)
 	logRequests := make(chan backendRequest, 1)
@@ -75,8 +78,16 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 				contentType:   r.Header.Get("Content-Type"),
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(enrollResponse{JWTAssertion: jwt})
+			currentJWT := jwt
+			if r.Header.Get("Authorization") == "Bearer rotated-sak" {
+				currentJWT = rotatedJWT
+			}
+			_ = json.NewEncoder(w).Encode(enrollResponse{JWTAssertion: currentJWT})
 		case "/metrics":
+			if rejectInitialJWT.Load() && r.Header.Get("Authorization") == "Bearer "+jwt {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			payload, readErr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			request := pmetricotlp.NewExportRequest()
 			if readErr == nil {
@@ -144,12 +155,14 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 		Bytes: backend.Certificate().Raw,
 	}), 0o600))
 
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte(" \tintegration-sak\r\n"), 0o600))
 	configPath := filepath.Join(t.TempDir(), "collector.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(fmt.Sprintf(`
 extensions:
   sakauth:
     enroll_endpoint: %[1]s/enroll
-    sak_token: ${env:FLEETINT_TEST_ENROLLMENT_TOKEN}
+    sak_token_file: %[5]s
     tls:
       ca_file: %[4]s
   health_check:
@@ -189,14 +202,13 @@ service:
       receivers: [otlp]
       processors: [memory_limiter, batch]
       exporters: [otlp_http/backend]
-`, backend.URL, healthPort, receiverPort, caPath)), 0o600))
+`, backend.URL, healthPort, receiverPort, caPath, tokenPath)), 0o600))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	logPath := filepath.Join(t.TempDir(), "collector.log")
 	logFile, err := os.Create(logPath)
 	require.NoError(t, err)
 	cmd := exec.CommandContext(ctx, collectorBinary, "--config="+configPath)
-	cmd.Env = append(os.Environ(), "FLEETINT_TEST_ENROLLMENT_TOKEN= \tintegration-sak\r\n")
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	require.NoError(t, cmd.Start())
@@ -298,6 +310,36 @@ service:
 		require.Equal(t, "integration-node", machineID.Str())
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for gateway OTLP log export")
+	}
+
+	// Rotate the projected token without restarting the collector, then make the
+	// backend reject the old JWT so that the live exporter must re-enroll.
+	replacement := tokenPath + ".new"
+	require.NoError(t, os.WriteFile(replacement, []byte("rotated-sak"), 0o600))
+	require.NoError(t, os.Rename(replacement, tokenPath))
+	rejectInitialJWT.Store(true)
+	request, err = http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://127.0.0.1:"+strconv.Itoa(receiverPort)+"/v1/metrics", bytes.NewReader(payload))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/x-protobuf")
+	response, err = http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	select {
+	case request := <-enrollmentRequests:
+		require.Equal(t, "Bearer rotated-sak", request.authorization)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for re-enrollment with rotated token")
+	}
+	select {
+	case request := <-metricRequests:
+		require.NoError(t, request.err)
+		require.Equal(t, "Bearer "+rotatedJWT, request.authorization)
+		require.Equal(t, 1, request.metrics.MetricCount())
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for export after re-enrollment")
 	}
 }
 
