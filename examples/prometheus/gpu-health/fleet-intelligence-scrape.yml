@@ -12,6 +12,13 @@
           - fleet-intelligence
 
   relabel_configs:
+    # Scrape only pods owned by the agent DaemonSet.
+    - source_labels:
+        - __meta_kubernetes_pod_controller_kind
+        - __meta_kubernetes_pod_controller_name
+      action: keep
+      regex: DaemonSet;fleet-intelligence-agent
+
     # Scrape only explicitly annotated agent pods.
     - source_labels:
         - __meta_kubernetes_pod_annotation_prometheus_io_scrape

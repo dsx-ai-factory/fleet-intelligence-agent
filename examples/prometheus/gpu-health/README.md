@@ -1,111 +1,108 @@
 # GPU Health --- Prometheus Configuration and Alerts
 
-This example contains Prometheus configuration for scraping NVIDIA DCGM
-Exporter and alert rules for GPU monitoring availability.
+This example configures Prometheus to scrape GPU and system metrics from
+Fleet Intelligence Agent and load alerts for agent availability and GPU
+health.
 
 ## Prerequisites
 
--   Prometheus running in the cluster.
--   NVIDIA DCGM Exporter deployed and exposing its metrics endpoint.
--   Prometheus service discovery configured to discover the DCGM
-    Exporter endpoint.
+-   Fleet Intelligence Agent deployed as a DaemonSet in the
+    `fleet-intelligence` namespace, with GPU metrics enabled and access to
+    DCGM.
+-   Prometheus running in the cluster with Kubernetes pod discovery
+    configured.
+-   kube-state-metrics scraped by Prometheus for the
+    `FleetIntelligenceAgentMissingFromDiscovery` alert.
+
+The scrape job connects to each agent pod at its IP on port `15133`.
+Configure the agent to listen on a pod-reachable address (for example,
+`0.0.0.0:15133`); the Helm chart's default listener is localhost-only.
+Annotate agent pods so the supplied scrape job discovers them:
+
+```yaml
+listenAddress: 0.0.0.0:15133
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/path: /metrics
+  prometheus.io/port: "15133"
+```
 
 ## Files
 
-This directory is intended to contain:
+-   `fleet-intelligence-scrape.yml` --- Prometheus scrape job for Fleet
+    Intelligence Agent pods.
+-   `fleet-intelligence-alerts.yml` --- alerting rules for agent
+    availability, discovery, and GPU health.
 
--   `prometheus-scrape.yaml` --- scrape job for DCGM Exporter.
--   `gpu-health-rules.yaml` --- alerting rules for DCGM Exporter
-    availability and GPU health.
+## Configure scraping
 
-Keep the scrape job and alert rule files alongside this README so they
-can be reviewed and applied together.
+Add the list item from `fleet-intelligence-scrape.yml` to the
+`scrape_configs` section of your Prometheus configuration. It uses
+Kubernetes pod discovery in the `fleet-intelligence` namespace, selects
+pods owned by the `fleet-intelligence-agent` DaemonSet and running pods
+with `prometheus.io/scrape: "true"`, and reads the metrics path and port
+from pod annotations. Merge it with your existing configuration rather
+than replacing it.
 
-## Scrape configuration
+Apply the updated Prometheus configuration using the mechanism supported
+by your installation, such as Helm values or a mounted configuration
+file.
 
-The scrape job must discover the DCGM Exporter service endpoint and
-scrape its Prometheus metrics port. For Kubernetes endpoint discovery,
-constrain discovery to the namespace and service used by the deployment,
-and keep the intended metrics port.
+## Load alert rules
 
-Example structure (adjust namespace, service name, and port name to
-match the deployment):
+Make `fleet-intelligence-alerts.yml` available to Prometheus, then add
+its mounted path to the top-level `rule_files` configuration. For
+example:
 
-``` yaml
-- job_name: dcgm-exporter
-  kubernetes_sd_configs:
-    - role: endpoints
-      namespaces:
-        names:
-          - gpu-monitoring
-  relabel_configs:
-    - source_labels: [__meta_kubernetes_service_name]
-      action: keep
-      regex: dcgm-exporter
-    - source_labels: [__meta_kubernetes_endpoint_port_name]
-      action: keep
-      regex: metrics
+```yaml
+rule_files:
+  - /etc/prometheus/rules/fleet-intelligence-alerts.yml
 ```
 
-Add this job to the Prometheus scrape configuration using the mechanism
-supported by your Prometheus installation (for example, Helm chart
-values or a mounted configuration file).
+Reload or restart Prometheus as required by your installation, then
+confirm the rules appear on its Rules page. The missing-discovery alert
+requires Prometheus to scrape the expected kube-state-metrics series;
+check that it is present before enabling the rule:
+
+```promql
+kube_daemonset_status_desired_number_scheduled{
+  namespace="fleet-intelligence",
+  daemonset="fleet-intelligence-agent"
+}
+```
 
 ## Verify scraping
 
-Check that the exporter target is healthy:
+Check that Prometheus discovers and successfully scrapes the agent:
 
-``` promql
-up{job="dcgm-exporter"}
+```promql
+up{job="fleet-intelligence-agent"}
 ```
 
-A value of `1` indicates that Prometheus successfully scraped the
-target. A value of `0` indicates a scrape failure.
+Each discovered, healthy agent target should return `1`. A `0` indicates
+a scrape failure; no series indicates that no matching target is
+discovered.
 
-Check that GPU metrics are present:
+Check that the agent exposes GPU metrics used by the supplied rules:
 
-``` promql
-DCGM_FI_DEV_GPU_UTIL_RATIO
+```promql
+dcgm_fi_dev_gpu_temp
 ```
 
-Other useful metrics, when exposed by the installed DCGM Exporter
-version, include:
-
-``` promql
-DCGM_FI_DEV_GPU_TEMP_CELSIUS
-DCGM_FI_DEV_BOARD_POWER_WATTS
-DCGM_FI_DEV_FB_USED_BYTES
-DCGM_FI_DEV_FB_CAPACITY_BYTES
+```promql
+dcgm_fi_dev_fb_used_percent
 ```
 
-## Alerting
-
-The alert rules in `gpu-health-rules.yaml` should cover at least:
-
--   **DCGM exporter scrape failure:** alert when the discovered exporter
-    target reports `up == 0` for the configured duration.
--   **DCGM exporter missing from discovery:** alert when the expected
-    exporter target disappears entirely from Prometheus service
-    discovery. An `up == 0` rule alone does not detect a target that is
-    no longer discovered.
-
-The missing-target rule must use an explicit expected-target signal,
-such as the desired number of exporter pods/endpoints from Kubernetes
-state metrics or another reliable inventory signal. Do not assume that
-`absent(up{job="dcgm-exporter"})` alone can distinguish an exporter
-outage from a Prometheus discovery/configuration problem.
-
-If the rule depends on kube-state-metrics, document that dependency and
-ensure Prometheus scrapes the required kube-state-metrics series.
-
+Metric series can be absent when no GPU data is available. The
+`FleetIntelligenceAgentDown` and
+`FleetIntelligenceAgentMissingFromDiscovery` rules additionally require
+the corresponding scrape targets and kube-state-metrics data.
 
 ## Security and deployment notes
 
--   Restrict access to the DCGM Exporter metrics endpoint to Prometheus
-    and other explicitly authorized monitoring components.
+-   Restrict access to the agent metrics endpoint to Prometheus and
+    other explicitly authorized monitoring components.
 -   Do not expose metrics endpoints publicly.
--   Adapt namespaces, service names, labels, and port names to the
-    actual deployment.
 -   Review the rendered Prometheus configuration and target status after
     applying changes.
 
