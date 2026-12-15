@@ -158,7 +158,7 @@ func (e *sakAuthExtension) refreshJWT(ctx context.Context, staleJWT string) (str
 // and returns the JWT from the response.
 func (e *sakAuthExtension) performEnrollment(ctx context.Context) (string, error) {
 	token := strings.TrimSpace(string(e.cfg.SAKToken))
-	if e.cfg.SAKTokenFile != "" {
+	if strings.TrimSpace(e.cfg.SAKTokenFile) != "" {
 		file, err := os.Open(e.cfg.SAKTokenFile)
 		if err != nil {
 			return "", fmt.Errorf("sakauth: cannot open token file: %w", err)

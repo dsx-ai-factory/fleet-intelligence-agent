@@ -146,6 +146,20 @@ func TestConfigRejectsMultipleTokenSources(t *testing.T) {
 	require.ErrorContains(t, cfg.Validate(), "only one")
 }
 
+func TestWhitespaceTokenFileUsesInlineToken(t *testing.T) {
+	seen := make(chan string, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{"jwtAssertion":"jwt"}`)
+	}))
+	defer server.Close()
+	ext, err := newSAKAuthExtension(&Config{EnrollEndpoint: server.URL, SAKToken: "inline-token", SAKTokenFile: " \t"})
+	require.NoError(t, err)
+	ext.client = server.Client()
+	require.NoError(t, ext.Start(context.Background(), nil))
+	require.Equal(t, "Bearer inline-token", <-seen)
+}
+
 func TestEnrollmentTrimsOnlySurroundingTokenWhitespace(t *testing.T) {
 	cases := []struct{ name, token, expected string }{
 		{"bare", "sak-token", "sak-token"},

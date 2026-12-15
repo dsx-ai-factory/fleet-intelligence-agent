@@ -70,6 +70,42 @@ class GatewayChartTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             render("enroll.enabled=true", "enroll.endpoint=https://example.com?bad=query", "enroll.tokenSecretName=agent-secret")
 
+    def test_gateway_inherits_agent_tolerations_and_allows_override(self):
+        settings = ("enroll.enabled=true", "enroll.endpoint=https://example.com", "enroll.tokenSecretName=agent-secret", "tolerations[0].key=gpu", "tolerations[0].operator=Exists", "tolerations[0].effect=NoSchedule")
+        gateway = render(*settings).split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1]
+        self.assertIn('key: gpu', gateway)
+        self.assertIn('effect: NoSchedule', gateway)
+        gateway = render(*settings, "otelGateway.tolerations[0].key=dedicated-gateway", "otelGateway.tolerations[0].operator=Exists").split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1]
+        self.assertIn('key: dedicated-gateway', gateway)
+        self.assertNotIn('key: gpu', gateway)
+        cmd = ["helm", "template", "test", str(CHART)]
+        for value in settings:
+            cmd.extend(["--set", value])
+        cmd.extend(["--set-json", "otelGateway.tolerations=[]"])
+        out = subprocess.run(cmd, text=True, capture_output=True, check=True).stdout
+        gateway = out.split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1]
+        self.assertNotIn('tolerations:', gateway)
+
+    def test_proxy_configuration_and_gateway_bypass(self):
+        settings = ("enroll.enabled=true", "enroll.endpoint=https://example.com", "enroll.tokenSecretName=agent-secret", "env.HTTP_PROXY=http://proxy:3128", "env.HTTPS_PROXY=http://proxy:3128", "env.NO_PROXY=internal.example")
+        out = render(*settings)
+        agent = out.split('      containers:\n        - name: fleet-intelligence-agent\n', 1)[1].split('\n---', 1)[0]
+        gateway = out.split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1]
+        self.assertEqual(1, agent.count('name: NO_PROXY'))
+        self.assertIn('value: "internal.example,fleet-intelligence-agent-otel-gateway"', agent)
+        self.assertIn('name: HTTPS_PROXY\n              value: "http://proxy:3128"', gateway)
+        self.assertIn('name: NO_PROXY\n              value: "internal.example"', gateway)
+
+        custom = render(*settings, "env.FLEETINT_COLLECTOR_ENDPOINT=http://custom:4318")
+        agent = custom.split('      containers:\n        - name: fleet-intelligence-agent\n', 1)[1].split('\n---', 1)[0]
+        self.assertEqual(1, agent.count('name: NO_PROXY'))
+        self.assertIn('value: "internal.example"', agent)
+        self.assertNotIn('internal.example,fleet-intelligence-agent-otel-gateway', agent)
+
+        lower = render("enroll.enabled=true", "enroll.endpoint=https://example.com", "enroll.tokenSecretName=agent-secret", "env.no_proxy=lower.example")
+        agent = lower.split('      containers:\n        - name: fleet-intelligence-agent\n', 1)[1].split('\n---', 1)[0]
+        self.assertIn('value: "lower.example,fleet-intelligence-agent-otel-gateway"', agent)
+
 
 if __name__ == "__main__":
     unittest.main()

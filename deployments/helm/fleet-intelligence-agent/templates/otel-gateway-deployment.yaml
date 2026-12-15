@@ -61,6 +61,14 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- $tolerations := .Values.tolerations }}
+      {{- if hasKey .Values.otelGateway "tolerations" }}
+      {{- $tolerations = .Values.otelGateway.tolerations }}
+      {{- end }}
+      {{- with $tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -86,6 +94,13 @@ spec:
           args:
             - --config=/etc/otelcol/config.yaml
           env:
+            {{- range $name := list "HTTP_PROXY" "HTTPS_PROXY" "NO_PROXY" "http_proxy" "https_proxy" "no_proxy" }}
+            {{- $value := get $.Values.env $name }}
+            {{- if $value }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
             - name: BACKEND_ENDPOINT
               value: {{ if .Values.otelGateway.backendEndpoint }}{{ .Values.otelGateway.backendEndpoint | trimSuffix "/" | quote }}{{ else }}{{ printf "%s/api/v1/health" (include "fleet-intelligence-agent.backendOrigin" .) | quote }}{{ end }}
             - name: ENROLL_ENDPOINT
