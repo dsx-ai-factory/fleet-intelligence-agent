@@ -76,6 +76,8 @@ data:
         # inventory writes synthesized from their metrics and logs.
         headers:
           X-Agent-Mode: direct-inventory-write
+        # Avoid stalling concurrent exports on a single TCP connection during packet loss.
+        force_attempt_http2: false
         auth:
           authenticator: sakauth
         retry_on_failure:
@@ -85,8 +87,10 @@ data:
           max_elapsed_time: 300s
         sending_queue:
           enabled: true
-          num_consumers: 4
-          queue_size: 1000
+          num_consumers: 16
+          sizer: bytes
+          queue_size: 201326592  # 192 MiB per signal
+          block_on_overflow: false
 
     service:
       extensions: [sakauth, health_check]
