@@ -124,6 +124,10 @@ spec:
               value: {{ $value | quote }}
             {{- end }}
             {{- end }}
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             - name: FLEETINT_TOKEN
               {{- if .Values.enroll.tokenSecretName }}
               valueFrom:
