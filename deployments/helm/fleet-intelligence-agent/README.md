@@ -87,10 +87,14 @@ Common values (defaults from `values.yaml`):
 | `serviceAccount.name` | `""` | ServiceAccount name. |
 | `serviceAccount.automountToken` | `false` | Automount service account token. |
 | `serviceAccount.annotations` | `{}` | ServiceAccount annotations, e.g. for workload identity. |
+| `otelGateway.resources.requests.memory` | `256Mi` | Memory request per gateway pod. |
+| `otelGateway.resources.limits.memory` | `1Gi` | Memory limit per gateway pod. |
 | `otelGateway.annotations` | `{}` | Gateway Deployment annotations. |
 | `otelGateway.podLabels` | `{}` | Gateway pod labels. |
 | `otelGateway.podAnnotations` | `{}` | Gateway pod annotations. |
 | `otelGateway.service.annotations` | `{}` | Gateway Service annotations. |
+
+The gateway uses HTTP/1.1 for backend telemetry so concurrent requests can use separate TCP connections. Metrics and logs each have 16 workers and a 192 MiB in-memory queue per gateway pod. The two queues can hold up to 384 MiB of serialized payloads combined. When a queue fills, the gateway drops new batches for that signal. The queue budget excludes in-flight requests and other process memory.
 
 The telemetry gateway trims leading and trailing whitespace from its enrollment token before authentication and rejects whitespace-only values. Characters inside the token are preserved.
 
