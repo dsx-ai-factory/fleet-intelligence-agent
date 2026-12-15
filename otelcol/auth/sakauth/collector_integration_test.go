@@ -44,6 +44,7 @@ import (
 const collectorIntegrationEnv = "FLEETINT_OTELCOL_INTEGRATION"
 
 type backendRequest struct {
+	protocol      string
 	authorization string
 	actorID       string
 	agentMode     string
@@ -67,7 +68,7 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 	enrollmentRequests := make(chan backendRequest, 1)
 	metricRequests := make(chan backendRequest, 1)
 	logRequests := make(chan backendRequest, 1)
-	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/enroll":
 			enrollmentRequests <- backendRequest{
@@ -84,6 +85,7 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 			}
 			metricRequests <- backendRequest{
 				authorization: r.Header.Get("Authorization"),
+				protocol:      r.Proto,
 				actorID:       r.Header.Get("Nv-Actor-Id"),
 				agentMode:     r.Header.Get("X-Agent-Mode"),
 				contentType:   r.Header.Get("Content-Type"),
@@ -109,6 +111,7 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 			}
 			logRequests <- backendRequest{
 				authorization: r.Header.Get("Authorization"),
+				protocol:      r.Proto,
 				actorID:       r.Header.Get("Nv-Actor-Id"),
 				agentMode:     r.Header.Get("X-Agent-Mode"),
 				contentType:   r.Header.Get("Content-Type"),
@@ -130,6 +133,9 @@ func TestCollectorGatewayEndToEnd(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
+	// Offer HTTP/2 so an exporter that re-enables it fails the protocol assertions.
+	backend.EnableHTTP2 = true
+	backend.StartTLS()
 	defer backend.Close()
 
 	receiverPort := availableTCPPort(t)
@@ -172,6 +178,7 @@ exporters:
     metrics_endpoint: %[1]s/metrics
     logs_endpoint: %[1]s/logs
     compression: none
+    force_attempt_http2: false
     headers:
       X-Agent-Mode: direct-inventory-write
     tls:
@@ -256,6 +263,7 @@ service:
 	select {
 	case backendRequest := <-metricRequests:
 		require.NoError(t, backendRequest.err)
+		require.Equal(t, "HTTP/1.1", backendRequest.protocol)
 		require.Equal(t, "direct-inventory-write", backendRequest.agentMode)
 		require.Equal(t, "Bearer "+jwt, backendRequest.authorization)
 		require.Empty(t, backendRequest.actorID, "gateway must not set Nv-Actor-Id; Envoy injects it from the verified JWT")
@@ -286,6 +294,7 @@ service:
 	select {
 	case backendRequest := <-logRequests:
 		require.NoError(t, backendRequest.err)
+		require.Equal(t, "HTTP/1.1", backendRequest.protocol)
 		require.Equal(t, "direct-inventory-write", backendRequest.agentMode)
 		require.Equal(t, "Bearer "+jwt, backendRequest.authorization)
 		require.Empty(t, backendRequest.actorID, "gateway must not set Nv-Actor-Id; Envoy injects it from the verified JWT")
