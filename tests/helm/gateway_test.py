@@ -70,21 +70,16 @@ class GatewayChartTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             render("enroll.enabled=true", "enroll.endpoint=https://example.com?bad=query", "enroll.tokenSecretName=agent-secret")
 
-    def test_gateway_inherits_agent_tolerations_and_allows_override(self):
+    def test_gateway_tolerations_are_independent_of_agent(self):
         settings = ("enroll.enabled=true", "enroll.endpoint=https://example.com", "enroll.tokenSecretName=agent-secret", "tolerations[0].key=gpu", "tolerations[0].operator=Exists", "tolerations[0].effect=NoSchedule")
-        gateway = render(*settings).split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1]
-        self.assertIn('key: gpu', gateway)
-        self.assertIn('effect: NoSchedule', gateway)
+        out = render(*settings)
+        agent = out.split('# Source: fleet-intelligence-agent/templates/daemonset.yaml', 1)[1].split('\n---', 1)[0]
+        gateway = out.split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1].split('\n---', 1)[0]
+        self.assertIn('key: gpu', agent)
+        self.assertNotIn('tolerations:', gateway)
         gateway = render(*settings, "otelGateway.tolerations[0].key=dedicated-gateway", "otelGateway.tolerations[0].operator=Exists").split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1]
         self.assertIn('key: dedicated-gateway', gateway)
         self.assertNotIn('key: gpu', gateway)
-        cmd = ["helm", "template", "test", str(CHART)]
-        for value in settings:
-            cmd.extend(["--set", value])
-        cmd.extend(["--set-json", "otelGateway.tolerations=[]"])
-        out = subprocess.run(cmd, text=True, capture_output=True, check=True).stdout
-        gateway = out.split('# Source: fleet-intelligence-agent/templates/otel-gateway-deployment.yaml', 1)[1]
-        self.assertNotIn('tolerations:', gateway)
 
     def test_proxy_configuration_and_gateway_bypass(self):
         settings = ("enroll.enabled=true", "enroll.endpoint=https://example.com", "enroll.tokenSecretName=agent-secret", "env.HTTP_PROXY=http://proxy:3128", "env.HTTPS_PROXY=http://proxy:3128", "env.NO_PROXY=internal.example")

@@ -91,7 +91,7 @@ Common values (defaults from `values.yaml`):
 | `otelGateway.resources.requests.memory` | `256Mi` | Memory request per gateway pod. |
 | `otelGateway.resources.limits.memory` | `1Gi` | Memory limit per gateway pod. |
 | `otelGateway.annotations` | `{}` | Gateway Deployment annotations. |
-| `otelGateway.tolerations` | (inherits `tolerations`) | Gateway pod tolerations; set an explicit list to override the agent's tolerations. |
+| `otelGateway.tolerations` | `[]` | Gateway pod tolerations, independent of the agent's tolerations. |
 | `otelGateway.podLabels` | `{}` | Gateway pod labels. |
 | `otelGateway.podAnnotations` | `{}` | Gateway pod annotations. |
 | `otelGateway.service.annotations` | `{}` | Gateway Service annotations. |

@@ -72,9 +72,11 @@ If `env.FLEETINT_COLLECTOR_ENDPOINT` is set to a non-empty value, the agent
 continues to use that endpoint even when the chart deploys its gateway. Remove
 that override to route the agent through the chart-managed gateway.
 
-The gateway inherits the agent's `tolerations` by default, so it can be scheduled
-on tainted GPU nodes. Set `otelGateway.tolerations` to override them, including
-an empty list to disable inheritance. The gateway also inherits the proxy
+The gateway has its own `otelGateway.tolerations`, which default to an empty list
+independently of agent tolerations. Ensure at least one node can schedule the
+gateway, or configure gateway tolerations for an appropriate node. Tolerations
+permit scheduling on tainted nodes; they do not select system or CPU nodes.
+The gateway also inherits the proxy
 environment settings in `env`; the generated agent-to-gateway Service hostname
 is appended to the agent's `NO_PROXY` so local telemetry bypasses the proxy.
 

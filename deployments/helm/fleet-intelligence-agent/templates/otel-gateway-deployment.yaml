@@ -61,11 +61,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- $tolerations := .Values.tolerations }}
-      {{- if hasKey .Values.otelGateway "tolerations" }}
-      {{- $tolerations = .Values.otelGateway.tolerations }}
-      {{- end }}
-      {{- with $tolerations }}
+      {{- with .Values.otelGateway.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

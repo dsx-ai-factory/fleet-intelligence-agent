@@ -176,8 +176,8 @@ otelGateway:
   replicas: 2
   terminationGracePeriodSeconds: 30
 
-  # Omit to inherit the agent's tolerations; set [] to disable inheritance.
-  # tolerations: []
+  # Gateway pod tolerations are independent of the GPU agent's tolerations.
+  tolerations: []
 
   # Deployment annotations; these take precedence over commonAnnotations.
   annotations: {}
