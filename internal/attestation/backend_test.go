@@ -18,6 +18,7 @@ package attestation
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ type stubState struct {
 	jwtOK     bool
 	jwtErr    error
 	setJWT    string
+	sak       string
 	agentUUID string
 	agentOK   bool
 	agentErr  error
@@ -45,7 +47,7 @@ func (s *stubState) GetBackendBaseURL(context.Context) (string, bool, error) {
 func (s *stubState) SetBackendBaseURL(context.Context, string) error { return nil }
 func (s *stubState) GetJWT(context.Context) (string, bool, error)    { return s.jwt, s.jwtOK, s.jwtErr }
 func (s *stubState) SetJWT(_ context.Context, v string) error        { s.setJWT = v; s.jwt = v; return nil }
-func (s *stubState) GetSAK(context.Context) (string, bool, error)    { return "", false, nil }
+func (s *stubState) GetSAK(context.Context) (string, bool, error)    { return s.sak, s.sak != "", nil }
 func (s *stubState) SetSAK(context.Context, string) error            { return nil }
 func (s *stubState) GetAgentUUID(context.Context) (string, bool, error) {
 	return s.agentUUID, s.agentOK, s.agentErr
@@ -88,20 +90,78 @@ type recordingClient struct {
 	lastJWT       string
 	lastReq       *backendclient.AttestationRequest
 	nonceResp     *backendclient.NonceResponse
+	enrollFn      func(string) (string, error)
+	nonceFn       func(string) (*backendclient.NonceResponse, error)
+	submitFn      func(string) error
 }
 
-func (c *recordingClient) Enroll(context.Context, string) (string, error) { return "", nil }
+func (c *recordingClient) Enroll(_ context.Context, sak string) (string, error) {
+	if c.enrollFn != nil {
+		return c.enrollFn(sak)
+	}
+	return "", nil
+}
 func (c *recordingClient) UpsertNode(context.Context, string, *backendclient.NodeUpsertRequest, string) (*backendclient.NodeUpsertResponse, error) {
 	return nil, nil
 }
-func (c *recordingClient) GetNonce(context.Context, string, string) (*backendclient.NonceResponse, error) {
+func (c *recordingClient) GetNonce(_ context.Context, _ string, jwt string) (*backendclient.NonceResponse, error) {
+	if c.nonceFn != nil {
+		return c.nonceFn(jwt)
+	}
 	return c.nonceResp, nil
 }
 func (c *recordingClient) SubmitAttestation(_ context.Context, agentUUID string, req *backendclient.AttestationRequest, jwt string) error {
 	c.lastAgentUUID = agentUUID
 	c.lastJWT = jwt
 	c.lastReq = req
+	if c.submitFn != nil {
+		return c.submitFn(jwt)
+	}
 	return nil
+}
+
+func TestAttestationBackendRecoversJWTWithoutInventory(t *testing.T) {
+	for _, operation := range []string{"nonce", "submit"} {
+		t.Run(operation, func(t *testing.T) {
+			original := newBackendClient
+			t.Cleanup(func() { newBackendClient = original })
+			state := &stubState{baseURL: "https://backend.example.com", baseOK: true, jwt: "expired", jwtOK: true, sak: "sak"}
+			calls, enrolls := 0, 0
+			client := &recordingClient{enrollFn: func(sak string) (string, error) {
+				enrolls++
+				require.Equal(t, "sak", sak)
+				return "fresh", nil
+			}}
+			check := func(jwt string) error {
+				calls++
+				if calls == 1 {
+					require.Equal(t, "expired", jwt)
+					return &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
+				}
+				require.Equal(t, "fresh", jwt)
+				return nil
+			}
+			client.nonceFn = func(jwt string) (*backendclient.NonceResponse, error) {
+				if err := check(jwt); err != nil {
+					return nil, err
+				}
+				return &backendclient.NonceResponse{Nonce: "nonce"}, nil
+			}
+			client.submitFn = check
+			newBackendClient = func(string) (backendclient.Client, error) { return client, nil }
+			if operation == "nonce" {
+				nonce, _, jwt, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "expired")
+				require.NoError(t, err)
+				require.Equal(t, "nonce", nonce)
+				require.Equal(t, "fresh", jwt)
+			} else {
+				require.NoError(t, NewStateBackendSubmitter(state).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "expired"))
+			}
+			require.Equal(t, "fresh", state.jwt)
+			require.Equal(t, 2, calls)
+			require.Equal(t, 1, enrolls)
+		})
+	}
 }
 
 func TestToAttestationRequest(t *testing.T) {
