@@ -49,6 +49,48 @@ func TestNewHTTPWriter(t *testing.T) {
 	assert.NotNil(t, writer)
 }
 
+func TestCollectorWriterDoesNotExchangeAgentCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "unauthorized", status: http.StatusUnauthorized, wantErr: true},
+		{name: "response token", status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests, refreshes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				assert.Empty(t, r.Header.Get("Authorization"))
+				w.Header().Set("jwt_assertion", "collector-supplied-token")
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			converter := &mockOTLPConverter{convertFunc: func(*collector.HealthData) *converter.OTLPData {
+				return &converter.OTLPData{
+					Metrics: &metricsv1.MetricsData{ResourceMetrics: []*metricsv1.ResourceMetrics{{}}},
+					Logs:    &logsv1.LogsData{ResourceLogs: []*logsv1.ResourceLogs{{}}},
+				}
+			}}
+			writer := NewCollectorHTTPWriter(server.Client(), converter)
+			writer.SetJWTRefreshFunc(func(context.Context) (string, error) {
+				refreshes.Add(1)
+				return "refreshed-agent-token", nil
+			})
+			token, err := writer.Send(context.Background(), &collector.HealthData{}, server.URL, server.URL, 3, "stored-agent-token")
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Empty(t, token)
+			assert.Equal(t, int32(0), refreshes.Load())
+			assert.Equal(t, int32(2), requests.Load(), "one request per signal; no credential-bearing retry")
+		})
+	}
+}
+
 func TestHTTPWriter_Send_Success(t *testing.T) {
 	metricsRequests := 0
 	logsRequests := 0

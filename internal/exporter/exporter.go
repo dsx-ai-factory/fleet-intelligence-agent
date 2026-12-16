@@ -90,7 +90,13 @@ func New(ctx context.Context, opts ...ExporterOption) (Exporter, error) {
 	csvConverter := converter.NewCSVConverter()
 
 	fileWriter := writer.NewFileWriter(otlpConverter, csvConverter)
-	httpWriter := writer.NewHTTPWriter(options.httpClient, otlpConverter)
+	collectorMode := strings.TrimRight(options.config.CollectorEndpoint, "/") != ""
+	var httpWriter writer.HTTPWriter
+	if collectorMode {
+		httpWriter = writer.NewCollectorHTTPWriter(options.httpClient, otlpConverter)
+	} else {
+		httpWriter = writer.NewHTTPWriter(options.httpClient, otlpConverter)
+	}
 
 	exporter := &healthExporter{
 		ctx:        cctx,
@@ -102,7 +108,9 @@ func New(ctx context.Context, opts ...ExporterOption) (Exporter, error) {
 	}
 
 	// Set JWT refresh function on the HTTP writer
-	httpWriter.SetJWTRefreshFunc(exporter.refreshJWTToken)
+	if !collectorMode {
+		httpWriter.SetJWTRefreshFunc(exporter.refreshJWTToken)
+	}
 
 	return exporter, nil
 }
@@ -236,16 +244,21 @@ func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.Healt
 		return nil
 	}
 
-	if e.options.config.AuthToken == "" && strings.TrimRight(e.options.config.CollectorEndpoint, "/") == "" {
+	collectorMode := strings.TrimRight(e.options.config.CollectorEndpoint, "/") != ""
+	if e.options.config.AuthToken == "" && !collectorMode {
 		log.Logger.Warnw("No auth token configured, exporting without authentication")
 	}
 
-	newToken, sendErr := e.httpWriter.Send(ctx, data, e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint, e.options.config.RetryMaxAttempts, e.options.config.AuthToken)
+	authToken := e.options.config.AuthToken
+	if collectorMode {
+		authToken = ""
+	}
+	newToken, sendErr := e.httpWriter.Send(ctx, data, e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint, e.options.config.RetryMaxAttempts, authToken)
 
 	// If we received a new JWT token, update it in metadata and config.
 	// This runs even when Send returned an error, because one signal may have
 	// succeeded and returned a refreshed token while the other failed.
-	if newToken != "" && newToken != e.options.config.AuthToken {
+	if !collectorMode && newToken != "" && newToken != e.options.config.AuthToken {
 		log.Logger.Info("Updating JWT token from server response")
 
 		if err := e.updateTokenInMetadata(ctx, newToken); err != nil {
