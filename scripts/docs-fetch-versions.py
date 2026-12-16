@@ -26,8 +26,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import io
 import json
+import posixpath
 import re
 import shutil
 import subprocess
@@ -39,6 +41,38 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).parent.parent
 FERN_DIR = REPO_ROOT / "fern"
 VERSIONS_DIR = FERN_DIR / "versions"
+GITHUB_REPO_URL = "https://github.com/dsx-ai-factory/fleet-intelligence-agent"
+
+# Link target: <angle-wrapped> (may contain spaces) or bare. A bare target may
+# contain balanced parentheses, one level deep (e.g. images/flow(v2).png).
+_TARGET = r"(?P<target><[^<>\n]*>|(?:[^()\s<]|\([^()\s]*\))(?:[^()\s]|\([^()\s]*\))*)"
+# Link or image text; may contain one level of nested brackets (e.g. [`a[0]`](x)).
+_TEXT = r"(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)"
+# Inline link or image: [text](target) with an optional "title", 'title', or
+# (title), and optional spaces around the target and title.
+INLINE_LINK_RE = re.compile(
+    rf"(?P<bang>!?)\[{_TEXT}\]"
+    rf'''\((?P<pre>\s*){_TARGET}(?P<title>\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?(?P<post>\s*)\)'''
+)
+# Reference-style image: ![text][label], ![text][], or ![text]. Expanded into
+# an inline image so it can get a raw file URL while links sharing the same
+# reference definition keep a blob URL.
+IMAGE_REF_RE = re.compile(rf"!\[{_TEXT}\](?!\()(?:\[(?P<label>[^\[\]]*)\])?")
+# Inline code span: a backtick run closed by the next run of the same length.
+CODE_SPAN_RE = re.compile(r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)")
+# Code fence line: 3+ backticks or tildes. Indentation is not limited to 3
+# spaces because fences inside list items are indented further.
+FENCE_RE = re.compile(r"^\s*(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
+# Reference-style link definition: [label]: target. Footnotes ([^x]:) excluded.
+REFERENCE_DEF_RE = re.compile(
+    r"^(?P<lead> {0,3}\[(?P<label>[^\]^][^\]]*)\]:\s*)(?P<target><[^<>\n]*>|\S+)"
+    r'''(?P<title>\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?'''
+)
+URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+# Lines that end a paragraph: a heading underline (after text) and a thematic
+# break such as *** or ---.
+SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 
 SPDX = (
     "# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES."
@@ -98,36 +132,226 @@ def sort_files(files: list[str]) -> list[str]:
     return ordered + remaining
 
 
-def fix_mdx(content: str) -> str:
-    """Apply MDX safety fixes to markdown content, skipping fenced code blocks."""
-    lines = content.split("\n")
-    in_code_block = False
+def rewrite_link_target(
+    target: str,
+    source_path: str,
+    staged_pages: dict[str, str],
+    tag: str,
+    is_image: bool = False,
+) -> str:
+    """
+    Rewrite a relative link target for the flattened versioned layout.
+
+    `source_path` is the repo path of the file containing the link (e.g.
+    "README.md" or "docs/usage.md"). `staged_pages` maps repo paths of staged
+    pages to their staged filenames. Links to staged pages become links to the
+    staged filename; links to anything else in the repo become GitHub URLs at
+    `tag`, since those files are not part of the published site.
+    """
+    if target.startswith("<") and target.endswith(">"):
+        inner = rewrite_link_target(target[1:-1], source_path, staged_pages, tag, is_image)
+        return f"<{inner}>"
+    if target.startswith(("#", "/")) or URL_SCHEME_RE.match(target):
+        return target
+
+    # Keep any ?query and #fragment as they are; only the path is resolved.
+    split = min((i for i in (target.find("?"), target.find("#")) if i != -1), default=len(target))
+    path, suffix = target[:split], target[split:]
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source_path), path))
+    if resolved == ".." or resolved.startswith("../"):
+        print(
+            f"  WARNING: {source_path}: link target {target!r} is outside the repository",
+            file=sys.stderr,
+        )
+        return target
+
+    if not is_image and resolved in staged_pages:
+        return staged_pages[resolved] + suffix
+
+    if not git_path_exists(tag, resolved):
+        print(
+            f"  WARNING: {source_path}: link target {target!r} does not exist at {tag}",
+            file=sys.stderr,
+        )
+
+    kind = "raw" if is_image else "blob"
+    return f"{GITHUB_REPO_URL}/{kind}/{tag}/{resolved}{suffix}"
+
+
+def normalize_label(label: str) -> str:
+    """Normalize a reference label for matching: labels are case-insensitive and
+    treat runs of whitespace as one space."""
+    return " ".join(label.split()).casefold()
+
+
+def is_escaped(text: str, pos: int) -> bool:
+    """Return whether the character at `pos` follows an odd number of backslashes."""
+    backslashes = len(text[:pos]) - len(text[:pos].rstrip("\\"))
+    return backslashes % 2 == 1
+
+
+def rewrite_links(
+    line: str,
+    source_path: str,
+    staged_pages: dict[str, str],
+    tag: str,
+    ref_defs: dict[str, tuple[str, str]],
+    is_definition: bool = False,
+) -> str:
+    """
+    Rewrite relative link targets in one line, leaving inline code spans alone.
+    `ref_defs` maps normalized reference labels to their original (target,
+    title); reference-style images are expanded into inline images with them.
+    `is_definition` says whether the line is a reference definition (see
+    reference_definition_lines).
+    """
+
+    def image_ref(m: re.Match[str]) -> str:
+        label = normalize_label(m.group("label") or m.group("text"))
+        if (
+            label not in ref_defs
+            or is_escaped(m.string, m.start())  # \![x] is "!" and a link
+            or any(start < m.start() < end for start, end in code_spans)
+        ):
+            return m.group(0)
+        target, title = ref_defs[label]
+        return f'![{m.group("text")}]({target}{title})'
+
+    def inline(m: re.Match[str]) -> str:
+        if any(start < m.start() < end for start, end in code_spans):
+            return m.group(0)  # link syntax shown inside `code`
+        is_image = bool(m.group("bang"))
+        if is_escaped(m.string, m.start()):
+            if not is_image:
+                return m.group(0)  # \[x](y) is literal text, not a link
+            is_image = False  # \![x](y) is "!" and a link
+        new_target = rewrite_link_target(
+            m.group("target"), source_path, staged_pages, tag, is_image=is_image
+        )
+        # The text may hold an image, e.g. a badge: [![CI](docs/ci.svg)](docs/ci.md)
+        new_text = rewrite_links(m.group("text"), source_path, staged_pages, tag, ref_defs)
+        return (
+            f'{m.group("bang")}[{new_text}]'
+            f'({m.group("pre")}{new_target}{m.group("title") or ""}{m.group("post")})'
+        )
+
+    def reference(m: re.Match[str]) -> str:
+        new_target = rewrite_link_target(m.group("target"), source_path, staged_pages, tag)
+        return m.group("lead") + new_target + (m.group("title") or "")
+
+    if is_definition:
+        line = REFERENCE_DEF_RE.sub(reference, line)
+    code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
+    line = IMAGE_REF_RE.sub(image_ref, line)
+    code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
+    return INLINE_LINK_RE.sub(inline, line)
+
+
+def mark_fenced_code(content: str) -> list[tuple[str, bool]]:
+    """
+    Split markdown into lines, each paired with whether it belongs to a fenced
+    code block (fence lines included). A fence closes only on the same marker
+    character, at least as long as the opening run, with nothing after it.
+    """
     result = []
-    for line in lines:
-        if re.match(r"^\s*```", line):
-            in_code_block = not in_code_block
+    open_fence: str | None = None
+    for line in content.split("\n"):
+        m = FENCE_RE.match(line)
+        if open_fence is not None:
+            result.append((line, True))
+            if (
+                m
+                and m.group("marker")[0] == open_fence[0]
+                and len(m.group("marker")) >= len(open_fence)
+                and not m.group("rest").strip()
+            ):
+                open_fence = None
+        elif m and not (m.group("marker")[0] == "`" and "`" in m.group("rest")):
+            # A backtick fence's info string cannot contain backticks;
+            # ```x``` on one line is inline code, not a fence.
+            open_fence = m.group("marker")
+            result.append((line, True))
+        else:
+            result.append((line, False))
+    return result
+
+
+def reference_definition_lines(lines: list[tuple[str, bool]]) -> list[bool]:
+    """
+    Return, for each line, whether it is a reference definition. A definition
+    cannot interrupt a paragraph, so text like "[x]: y" directly after a
+    paragraph line is plain text. It can follow a blank line, a heading
+    (including a === or --- underline), a thematic break, a code fence, or
+    another definition.
+    """
+    result = []
+    previous_allows = True  # start of file
+    previous_is_text = False
+    for line, in_code_block in lines:
+        is_def = not in_code_block and previous_allows and REFERENCE_DEF_RE.match(line) is not None
+        result.append(is_def)
+        ends_block = THEMATIC_BREAK_RE.match(line) or (previous_is_text and SETEXT_UNDERLINE_RE.match(line))
+        previous_allows = (
+            in_code_block or is_def or not line.strip() or line.lstrip().startswith("#") or bool(ends_block)
+        )
+        previous_is_text = not previous_allows
+    return result
+
+
+def fix_mdx(content: str, source_path: str, staged_pages: dict[str, str], tag: str) -> str:
+    """
+    Prepare one markdown file for the versioned Fern layout, skipping fenced
+    code blocks: apply MDX safety fixes and rewrite relative links (see
+    rewrite_link_target).
+    """
+    lines = mark_fenced_code(content)
+    definitions = reference_definition_lines(lines)
+
+    # Reference definitions can come before or after the images that use
+    # them, so collect them from the whole file first. The first definition of
+    # a label wins, as in CommonMark.
+    ref_defs: dict[str, tuple[str, str]] = {}
+    for (line, _), is_definition in zip(lines, definitions):
+        m = REFERENCE_DEF_RE.match(line)
+        if is_definition and m:
+            ref_defs.setdefault(normalize_label(m.group("label")), (m.group("target"), m.group("title") or ""))
+
+    result = []
+    for (line, in_code_block), is_definition in zip(lines, definitions):
         if not in_code_block:
-            # <https://...> autolinks → [url](url)
+            # Text shown inside `code` is literal in MDX, so the MDX fixes
+            # below must not change it.
+            code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
+            # <https://...> autolinks → [url](url). Not angle-wrapped link
+            # targets like [x]( <https://...> ) or [x]: <https://...>, which
+            # are already links.
+            protected = code_spans + [m.span("target") for m in INLINE_LINK_RE.finditer(line)]
+            ref = REFERENCE_DEF_RE.match(line)
+            if is_definition and ref:
+                protected.append(ref.span("target"))
             line = re.sub(
                 r"<(https://[^\s>]+)>",
-                lambda m: f"[{m.group(1)}]({m.group(1)})",
+                lambda m: (
+                    m.group(0)
+                    if any(start <= m.start() < end for start, end in protected)
+                    else f"[{m.group(1)}]({m.group(1)})"
+                ),
                 line,
             )
-            # Bare <digit → &lt;digit (e.g. <500MB, <1%)
-            line = re.sub(r"<(\d)", r"&lt;\1", line)
-            # Cross-directory CONTRIBUTING link
-            line = line.replace(
-                "../CONTRIBUTING.md",
-                "https://github.com/dsx-ai-factory/fleet-intelligence-agent/blob/main/CONTRIBUTING.md",
+            # Bare <digit → &lt;digit (e.g. <500MB, <1%), outside `code`.
+            code_spans = [m.span() for m in CODE_SPAN_RE.finditer(line)]
+            line = re.sub(
+                r"<(\d)",
+                lambda m: (
+                    m.group(0)
+                    if any(start < m.start() < end for start, end in code_spans)
+                    else f"&lt;{m.group(1)}"
+                ),
+                line,
             )
-            # Root pages are renamed when staged, so links between them must
-            # use the staged filenames on the published site.
-            for source_name, staged_name in ROOT_PAGES:
-                if source_name != staged_name:
-                    line = line.replace(
-                        f"]({source_name}",
-                        f"]({staged_name}",
-                    )
+            # Pages are flattened and root pages renamed when staged, so
+            # relative links written for the repo layout must be rewritten.
+            line = rewrite_links(line, source_path, staged_pages, tag, ref_defs, is_definition)
         result.append(line)
     return "\n".join(result)
 
@@ -143,6 +367,17 @@ def get_git_file(tag: str, path: str) -> str | None:
     if result.returncode != 0:
         return None
     return result.stdout
+
+
+@functools.lru_cache(maxsize=None)
+def git_path_exists(tag: str, path: str) -> bool:
+    """Return whether `path` (a file or directory) exists at `tag`."""
+    result = subprocess.run(
+        ["git", "cat-file", "-e", f"{tag}:{path}"],
+        capture_output=True,
+        cwd=REPO_ROOT,
+    )
+    return result.returncode == 0
 
 
 def discover_versions(keep: int) -> list[tuple[str, str]]:
@@ -177,7 +412,7 @@ def discover_versions(keep: int) -> list[tuple[str, str]]:
 def fetch_version(version_label: str, tag: str) -> list[str]:
     """
     Extract docs from a git tag into fern/versions/<version_label>-content/.
-    Applies MDX safety fixes to all .md files.
+    Applies MDX safety fixes and rewrites relative links in all .md files.
     Returns the sorted list of .md filenames fetched.
     """
     content_dir = VERSIONS_DIR / f"{version_label}-content"
@@ -194,24 +429,28 @@ def fetch_version(version_label: str, tag: str) -> list[str]:
     with tarfile.open(fileobj=io.BytesIO(archive_result.stdout)) as tar:
         tar.extractall(content_dir)
 
+    # Collect every page before writing any: rewriting links needs the full
+    # map of repo path -> staged filename for this tag.
+    pages: list[tuple[str, str, str]] = []  # (repo path, staged filename, content)
+
     # git archive preserves the docs/ prefix — flatten it
     docs_subdir = content_dir / "docs"
-    md_files: list[str] = []
     if docs_subdir.is_dir():
-        for src in docs_subdir.iterdir():
-            if src.suffix == ".md":
-                dest = content_dir / src.name
-                dest.write_text(fix_mdx(src.read_text()))
-                md_files.append(src.name)
+        for src in sorted(docs_subdir.iterdir()):
+            if src.is_file() and src.suffix == ".md":
+                pages.append((f"docs/{src.name}", src.name, src.read_text()))
         shutil.rmtree(docs_subdir)
 
     for src_name, dest_name in ROOT_PAGES:
         content = get_git_file(tag, src_name)
         if content is not None:
-            (content_dir / dest_name).write_text(fix_mdx(content))
-            md_files.append(dest_name)
+            pages.append((src_name, dest_name, content))
 
-    return sort_files(md_files)
+    staged_pages = {repo_path: dest for repo_path, dest, _ in pages}
+    for repo_path, dest, content in pages:
+        (content_dir / dest).write_text(fix_mdx(content, repo_path, staged_pages, tag))
+
+    return sort_files([dest for _, dest, _ in pages])
 
 
 def generate_nav_yml(version_label: str, md_files: list[str]) -> str:
