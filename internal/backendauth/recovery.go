@@ -29,9 +29,37 @@ import (
 // Serialize recovery within the agent process, even when workflows have distinct state handles.
 var recoveryLock = make(chan struct{}, 1)
 
+// WithJWTRefresh persists successful response-header refreshes independently of
+// telemetry. Serialize with recovery and ignore responses using an older JWT.
+func WithJWTRefresh(ctx context.Context, state agentstate.State) context.Context {
+	return backendclient.WithJWTRefresh(ctx, func(ctx context.Context, used, fresh string) error {
+		select {
+		case recoveryLock <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		defer func() { <-recoveryLock }()
+		current, ok, err := state.GetJWT(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok || current != used {
+			return nil
+		}
+		return state.SetJWT(ctx, fresh)
+	})
+}
+
 // Retry calls request once and retries a backend 401 once with a recovered JWT.
 // It returns the token used for the final request, including on retry failure.
 func Retry(ctx context.Context, state agentstate.State, client backendclient.Client, jwt string, request func(string) error) (string, error) {
+	// A nonce response or another workflow may have refreshed the shared token
+	// since the caller read it. Use that token without an avoidable 401.
+	if current, ok, err := state.GetJWT(ctx); err != nil {
+		return jwt, err
+	} else if ok && current != "" {
+		jwt = current
+	}
 	err := request(jwt)
 	var status *backendclient.HTTPStatusError
 	if !errors.As(err, &status) || status.StatusCode != http.StatusUnauthorized {

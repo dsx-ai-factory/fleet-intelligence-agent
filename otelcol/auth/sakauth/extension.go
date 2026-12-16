@@ -233,21 +233,7 @@ func (rt *sakRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, err
 	}
 
-	// The backend proactively sends a refreshed JWT in the response header when
-	// the current token is near expiry (>80% of max age). Store it immediately.
-	//
-	// Only install it if the stored token is still the one this request used.
-	// Exports run concurrently and responses can complete out of order, so an
-	// unconditional write lets a slow response overwrite a newer token already
-	// installed by another response or by the 401 refresh below, leaving every
-	// subsequent export authenticating with a stale JWT.
-	if newJWT := resp.Header.Get("jwt_assertion"); newJWT != "" && newJWT != usedJWT {
-		rt.ext.mu.Lock()
-		if rt.ext.jwt == usedJWT {
-			rt.ext.jwt = newJWT
-		}
-		rt.ext.mu.Unlock()
-	}
+	rt.ext.acceptResponseJWT(resp, usedJWT)
 
 	if resp.StatusCode != http.StatusUnauthorized {
 		return resp, nil
@@ -267,6 +253,11 @@ func (rt *sakRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, fmt.Errorf("sakauth: failed to replay request body for retry: %w", err)
 	}
 
+	defer func() {
+		if newBody != nil {
+			_ = newBody.Close()
+		}
+	}()
 	newJWT, err := rt.ext.refreshJWT(req.Context(), usedJWT)
 	if err != nil {
 		return nil, fmt.Errorf("sakauth: token refresh after 401 failed: %w", err)
@@ -274,6 +265,32 @@ func (rt *sakRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 
 	req = req.Clone(req.Context())
 	req.Body = newBody
+	newBody = nil // The transport owns the replay body from this point.
 	req.Header.Set("Authorization", "Bearer "+newJWT)
-	return rt.base.RoundTrip(req)
+	resp, err = rt.base.RoundTrip(req)
+	if err == nil {
+		rt.ext.acceptResponseJWT(resp, newJWT)
+	}
+	return resp, err
+}
+
+func (e *sakAuthExtension) acceptResponseJWT(resp *http.Response, usedJWT string) {
+	// The backend proactively sends a refreshed JWT in the response header when
+	// the current token is near expiry (>80% of max age). Store it immediately.
+	//
+	// Only install it if the stored token is still the one this request used.
+	// Exports run concurrently and responses can complete out of order, so an
+	// unconditional write lets a slow response overwrite a newer token already
+	// installed by another response or by the 401 refresh below, leaving every
+	// subsequent export authenticating with a stale JWT.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	if newJWT := resp.Header.Get("jwt_assertion"); newJWT != "" && newJWT != usedJWT {
+		e.mu.Lock()
+		if e.jwt == usedJWT {
+			e.jwt = newJWT
+		}
+		e.mu.Unlock()
+	}
 }

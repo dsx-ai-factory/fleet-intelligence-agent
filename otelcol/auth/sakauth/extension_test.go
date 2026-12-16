@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configopaque"
@@ -631,4 +632,65 @@ func TestConcurrentUnauthorizedResponsesSingleRefresh(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, int32(2), enrollments.Load())
+}
+
+func TestSignalsRefreshAfterUnauthorizedReplay(t *testing.T) {
+	for _, path := range []string{"/v1/metrics", "/v1/logs"} {
+		t.Run(path, func(t *testing.T) {
+			var enrolls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/enroll" {
+					enrolls.Add(1)
+					assert.Equal(t, "Bearer sak", r.Header.Get("Authorization"))
+					_, _ = io.WriteString(w, `{"jwtAssertion":"recovered"}`)
+					return
+				}
+				switch r.Header.Get("Authorization") {
+				case "Bearer expired":
+					w.WriteHeader(401)
+				case "Bearer recovered":
+					w.Header().Set("jwt_assertion", "proactive")
+					w.WriteHeader(200)
+				case "Bearer proactive":
+					w.WriteHeader(200)
+				default:
+					t.Errorf("unexpected JWT")
+					w.WriteHeader(403)
+				}
+			}))
+			defer server.Close()
+			ext, err := newSAKAuthExtension(&Config{EnrollEndpoint: server.URL + "/enroll", SAKToken: "sak"})
+			require.NoError(t, err)
+			ext.client = server.Client()
+			ext.jwt = "expired"
+			transport, err := ext.RoundTripper(server.Client().Transport)
+			require.NoError(t, err)
+			for range 2 {
+				req, err := http.NewRequest(http.MethodPost, server.URL+path, bytes.NewReader([]byte("payload")))
+				require.NoError(t, err)
+				resp, err := transport.RoundTrip(req)
+				require.NoError(t, err)
+				require.Equal(t, 200, resp.StatusCode)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, "proactive", ext.getJWT())
+			}
+			require.EqualValues(t, 1, enrolls.Load())
+		})
+	}
+}
+
+func TestFailedResponsesDoNotRefreshJWT(t *testing.T) {
+	for _, status := range []int{403, 500} {
+		ext := &sakAuthExtension{jwt: "current"}
+		transport, err := ext.RoundTripper(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: http.Header{"Jwt_assertion": []string{"invalid"}}, Body: http.NoBody}, nil
+		}))
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, "https://backend.example/v1/logs", http.NoBody)
+		require.NoError(t, err)
+		resp, err := transport.RoundTrip(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, "current", ext.getJWT())
+	}
 }

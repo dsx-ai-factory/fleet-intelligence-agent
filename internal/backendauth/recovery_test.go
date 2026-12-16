@@ -17,11 +17,15 @@ package backendauth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
@@ -85,4 +89,99 @@ func TestConcurrentBackendRecovery(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.EqualValues(t, 1, client.enrolls.Load())
+}
+
+// Each workflow must refresh without a metrics upload, including after recovery.
+func TestWorkflowResponseRefresh(t *testing.T) {
+	for _, operation := range []string{"inventory", "nonce", "attestation"} {
+		for _, expired := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/expired=%t", operation, expired), func(t *testing.T) {
+				state := &testState{jwt: "initial"}
+				enrolls := 0
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v1/agent/enroll" {
+						enrolls++
+						assert.Equal(t, "Bearer sak", r.Header.Get("Authorization"))
+						_, _ = w.Write([]byte(`{"jwtAssertion":"recovered"}`))
+						return
+					}
+					if expired && r.Header.Get("Authorization") == "Bearer initial" {
+						w.Header().Set("jwt_assertion", "must-ignore")
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					want := "initial"
+					if expired {
+						want = "recovered"
+					}
+					assert.Equal(t, "Bearer "+want, r.Header.Get("Authorization"))
+					w.Header().Set("jwt_assertion", "fresh-header")
+					_, _ = w.Write([]byte(`{"nodeGroup":"group","computeZone":"zone","nonce":"nonce"}`))
+				}))
+				defer server.Close()
+				baseURL, err := url.Parse(server.URL)
+				require.NoError(t, err)
+				client := backendclient.NewWithHTTPClient(baseURL, server.Client())
+				ctx := WithJWTRefresh(context.Background(), state)
+				_, err = Retry(ctx, state, client, "initial", func(jwt string) error {
+					switch operation {
+					case "inventory":
+						_, err := client.UpsertNode(ctx, "node", &backendclient.NodeUpsertRequest{}, jwt)
+						return err
+					case "nonce":
+						_, err := client.GetNonce(ctx, "node", jwt)
+						return err
+					default:
+						return client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, jwt)
+					}
+				})
+				require.NoError(t, err)
+				jwt, _, err := state.GetJWT(ctx)
+				require.NoError(t, err)
+				require.Equal(t, "fresh-header", jwt)
+				if expired {
+					require.Equal(t, 1, enrolls)
+				} else {
+					require.Zero(t, enrolls)
+				}
+			})
+		}
+	}
+}
+
+func TestLateResponseDoesNotOverwriteSharedJWT(t *testing.T) {
+	state := &testState{jwt: "newer"}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("jwt_assertion", "late")
+		_, _ = w.Write([]byte(`{"nodeGroup":"group","computeZone":"zone"}`))
+	}))
+	defer server.Close()
+	baseURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	client := backendclient.NewWithHTTPClient(baseURL, server.Client())
+	ctx := WithJWTRefresh(context.Background(), state)
+	_, err = client.UpsertNode(ctx, "node", &backendclient.NodeUpsertRequest{}, "older")
+	require.NoError(t, err)
+	jwt, _, _ := state.GetJWT(ctx)
+	require.Equal(t, "newer", jwt)
+}
+
+func TestWorkflowIgnoresRefreshHeaderOnFailure(t *testing.T) {
+	for _, status := range []int{401, 403, 500} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			state := &testState{jwt: "initial"}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("jwt_assertion", "invalid")
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			baseURL, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			client := backendclient.NewWithHTTPClient(baseURL, server.Client())
+			ctx := WithJWTRefresh(context.Background(), state)
+			require.Error(t, client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, "initial"))
+			jwt, _, _ := state.GetJWT(ctx)
+			require.Equal(t, "initial", jwt)
+		})
+	}
 }

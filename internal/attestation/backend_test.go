@@ -266,7 +266,8 @@ func TestStateProvidersAndSubmitter(t *testing.T) {
 	err = NewStateBackendSubmitter(state).Submit(context.Background(), result, "jwt-token")
 	require.NoError(t, err)
 	require.Equal(t, "node-1", recording.lastAgentUUID)
-	require.Equal(t, "jwt-token", recording.lastJWT)
+	// Submission must use the shared token updated since the caller read it.
+	require.Equal(t, "updated", recording.lastJWT)
 	require.NotNil(t, recording.lastReq)
 	require.Equal(t, "BLACKWELL", recording.lastReq.AttestationData.SDKResponse.Evidences[0].Arch)
 

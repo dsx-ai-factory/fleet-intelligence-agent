@@ -46,6 +46,15 @@ type Client interface {
 	SubmitAttestation(ctx context.Context, agentUUID string, req *AttestationRequest, jwt string) error
 }
 
+type jwtRefreshKey struct{}
+
+// WithJWTRefresh observes refreshed JWTs on successful backend responses. The
+// handler receives the request's JWT so callers can reject late stale updates.
+// Enrollment responses are excluded: their bearer credential is a service key.
+func WithJWTRefresh(ctx context.Context, handler func(context.Context, string, string) error) context.Context {
+	return context.WithValue(ctx, jwtRefreshKey{}, handler)
+}
+
 type client struct {
 	httpClient *http.Client
 	baseURL    *url.URL
@@ -189,6 +198,16 @@ func (c *client) doJSON(ctx context.Context, method string, pathElems []string, 
 		return fmt.Errorf("failed to make backend request: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && pathElems[len(pathElems)-1] != "enroll" {
+		if token := resp.Header.Get("jwt_assertion"); token != "" && token != bearerToken {
+			if handler, ok := ctx.Value(jwtRefreshKey{}).(func(context.Context, string, string) error); ok && handler != nil {
+				if err := handler(ctx, bearerToken, token); err != nil {
+					return fmt.Errorf("persist backend JWT refresh: %w", err)
+				}
+			}
+		}
+	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 	if err != nil {

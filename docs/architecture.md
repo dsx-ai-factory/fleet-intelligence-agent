@@ -109,3 +109,28 @@ flowchart TD
 - If DCGM is unavailable, DCGM-backed GPU components degrade while non-DCGM components can continue.
 - If GPU runtime/device access is unavailable in Kubernetes, GPU-facing checks may fail or report degraded state.
 - If upstream signals recover, component health transitions back based on normal collection/evaluation cycles.
+
+## Backend authentication and JWT recovery
+
+Inventory, nonce, and attestation requests save a refreshed JWT when a successful
+backend response includes the `jwt_assertion` header. Each workflow can refresh
+credentials independently of telemetry uploads. A late response using an older
+JWT does not replace a token already updated by another backend workflow.
+Before a request, the agent uses the current JWT from shared state. If the backend
+returns HTTP `401`, the agent obtains a new JWT from `/v1/agent/enroll` using its
+stored service key, persists it, and retries the request once. Other HTTP errors,
+including `403`, do not trigger re-enrollment. The existing nonce response's
+`jwtAssertion` JSON field remains supported.
+
+Direct telemetry export handles refresh headers and re-enrollment for both
+metrics and logs, including uploads that contain only logs. A JWT obtained while
+sending metrics is used immediately for logs in the same export. A token obtained
+by re-enrollment is retained even if the retried upload fails.
+
+When telemetry uses the OTel gateway, the gateway owns its backend JWT; agents do
+not send their JWTs to it. Metrics and logs share the gateway's authentication
+extension. Both signals consume refresh headers on successful initial and retried
+responses, and can re-enroll and replay a rejected request once. Concurrent
+rejections share recovered credentials, and failed responses do not replace the
+JWT. Gateway service-key rotation follows the mounted Secret behavior described
+in [Helm installation](install-helm.md).

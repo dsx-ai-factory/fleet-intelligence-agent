@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1247,4 +1248,71 @@ func TestHTTPWriter_sendOTLPRequest(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Empty(t, token)
+}
+
+func TestTelemetrySignalsRefreshIndependently(t *testing.T) {
+	for _, scenario := range []string{"metrics header", "metrics recovery", "metrics replay failure", "logs only header", "logs only recovery"} {
+		t.Run(scenario, func(t *testing.T) {
+			recovery := strings.Contains(scenario, "recovery") || scenario == "metrics replay failure"
+			logsOnly := strings.HasPrefix(scenario, "logs only")
+			refreshes, metrics, logs := 0, 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth := r.Header.Get("Authorization")
+				if r.URL.Path == "/metrics" {
+					metrics++
+					if recovery && auth == "Bearer initial" {
+						w.WriteHeader(401)
+						return
+					}
+					if scenario == "metrics replay failure" {
+						w.WriteHeader(403)
+						return
+					}
+					if !recovery {
+						w.Header().Set("jwt_assertion", "fresh")
+					}
+				} else {
+					logs++
+					if logsOnly {
+						if recovery && auth == "Bearer initial" {
+							w.WriteHeader(401)
+							return
+						}
+						if !recovery {
+							w.Header().Set("jwt_assertion", "fresh")
+						}
+					} else {
+						assert.Equal(t, "Bearer fresh", auth)
+					}
+				}
+				w.WriteHeader(200)
+			}))
+			defer server.Close()
+			conv := &mockOTLPConverter{convertFunc: func(*collector.HealthData) *converter.OTLPData {
+				data := &converter.OTLPData{Logs: &logsv1.LogsData{ResourceLogs: []*logsv1.ResourceLogs{{}}}}
+				if !logsOnly {
+					data.Metrics = &metricsv1.MetricsData{ResourceMetrics: []*metricsv1.ResourceMetrics{{}}}
+				}
+				return data
+			}}
+			writer := NewHTTPWriter(server.Client(), conv)
+			writer.SetJWTRefreshFunc(func(context.Context) (string, error) { refreshes++; return "fresh", nil })
+			jwt, err := writer.Send(context.Background(), &collector.HealthData{}, server.URL+"/metrics", server.URL+"/logs", 1, "initial")
+			if scenario == "metrics replay failure" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, "fresh", jwt)
+			if recovery {
+				require.Equal(t, 1, refreshes)
+			} else {
+				require.Zero(t, refreshes)
+			}
+			if logsOnly {
+				require.Zero(t, metrics)
+			}
+			require.GreaterOrEqual(t, logs, 1)
+		})
+	}
 }

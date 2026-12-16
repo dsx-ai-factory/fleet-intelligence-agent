@@ -133,8 +133,10 @@ func (w *httpWriter) Send(ctx context.Context, data *collector.HealthData, metri
 				"size_bytes", len(metricsBytes))
 			// Continue to send logs even if metrics fail
 			sendErrs = append(sendErrs, fmt.Errorf("failed to send metrics data: %w", err))
-		} else if token != "" {
+		}
+		if token != "" {
 			newToken = token
+			authToken = token
 		}
 	}
 
@@ -148,7 +150,8 @@ func (w *httpWriter) Send(ctx context.Context, data *collector.HealthData, metri
 		token, err := w.sendOTLPRequestWithRetry(ctx, logsBytes, "logs", data.CollectionID, data.MachineID, logsEndpoint, maxRetries, authToken)
 		if err != nil {
 			sendErrs = append(sendErrs, fmt.Errorf("failed to send critical logs data (includes events): %w", err))
-		} else if token != "" {
+		}
+		if token != "" {
 			newToken = token
 		}
 	}
@@ -170,6 +173,9 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 	}
 
 	currentAuthToken := authToken
+	// Preserve a token obtained by re-enrollment even if the replay fails or
+	// succeeds without another refresh header. Logs must use it immediately.
+	var refreshedToken string
 	var lastErr error
 	jwtRefreshAttempted := false
 
@@ -183,7 +189,10 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 					"attempt", attempt,
 					"total_attempts", maxRetries)
 			}
-			return token, nil
+			if token != "" {
+				refreshedToken = token
+			}
+			return refreshedToken, nil
 		}
 
 		lastErr = err
@@ -203,7 +212,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 					"data_type", dataType,
 					"collection_id", collectionID)
 				if !isRetryableRefreshError(refreshErr) {
-					return "", fmt.Errorf("non-retryable JWT refresh error on attempt %d: %w", attempt, refreshErr)
+					return refreshedToken, fmt.Errorf("non-retryable JWT refresh error on attempt %d: %w", attempt, refreshErr)
 				}
 				// A temporary refresh failure is retried like a failed send; the
 				// next 401 attempts the refresh again.
@@ -213,6 +222,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 					"data_type", dataType,
 					"collection_id", collectionID)
 				currentAuthToken = newJWT
+				refreshedToken = newJWT
 				jwtRefreshAttempted = true
 				// Don't increment attempt counter for JWT refresh retry
 				// Next push should use the new JWT token and succeed
@@ -229,7 +239,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 				"endpoint", endpoint,
 				"attempt", attempt,
 				"error", err)
-			return "", fmt.Errorf("non-retryable error on attempt %d: %w", attempt, err)
+			return refreshedToken, fmt.Errorf("non-retryable error on attempt %d: %w", attempt, err)
 		}
 
 		// If this was the last attempt, don't wait
@@ -250,7 +260,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 		// Wait before retrying (with context cancellation support)
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return refreshedToken, ctx.Err()
 		case <-time.After(delay):
 			// Continue to next attempt
 		}
@@ -263,7 +273,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 		"total_attempts", maxRetries,
 		"final_error", lastErr)
 
-	return "", fmt.Errorf("failed after %d attempts: %w", maxRetries, lastErr)
+	return refreshedToken, fmt.Errorf("failed after %d attempts: %w", maxRetries, lastErr)
 }
 
 // sendOTLPRequest sends a single OTLP request
