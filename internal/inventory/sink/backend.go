@@ -18,7 +18,9 @@ package sink
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 
@@ -103,6 +105,14 @@ func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) erro
 	outbound.LogIssues("inventory-backend-sink", "NodeUpsertRequest", outbound.ValidateNodeUpsertRequest(req), "agent_uuid", agentUUID)
 
 	resp, err := client.UpsertNode(ctx, agentUUID, req, jwt)
+	var statusErr *backendclient.HTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
+		currentJWT, refreshErr := s.recoverJWT(ctx, client, jwt)
+		if refreshErr != nil {
+			return refreshErr
+		}
+		resp, err = client.UpsertNode(ctx, agentUUID, req, currentJWT)
+	}
 	if err != nil {
 		return err
 	}
@@ -119,4 +129,33 @@ func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) erro
 		"node_group", resp.NodeGroup,
 		"compute_zone", resp.ComputeZone)
 	return nil
+}
+
+func (s *backendSink) recoverJWT(ctx context.Context, client backendclient.Client, rejectedJWT string) (string, error) {
+	// Another backend workflow may already have refreshed the stored token.
+	currentJWT, ok, err := s.state.GetJWT(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read agent JWT for inventory retry: %w", err)
+	}
+	if ok && currentJWT != "" && currentJWT != rejectedJWT {
+		return currentJWT, nil
+	}
+	sak, ok, err := s.state.GetSAK(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read enrollment credential for inventory recovery: %w", err)
+	}
+	if !ok || sak == "" {
+		return "", fmt.Errorf("inventory authentication failed: no enrollment credential available")
+	}
+	currentJWT, err = client.Enroll(ctx, sak)
+	if err != nil {
+		return "", fmt.Errorf("refresh agent JWT for inventory: %w", err)
+	}
+	if currentJWT == "" {
+		return "", fmt.Errorf("refresh agent JWT for inventory: empty token")
+	}
+	if err := s.state.SetJWT(ctx, currentJWT); err != nil {
+		return "", fmt.Errorf("persist refreshed agent JWT for inventory: %w", err)
+	}
+	return currentJWT, nil
 }

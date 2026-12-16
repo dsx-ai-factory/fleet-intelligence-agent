@@ -18,6 +18,7 @@ package sink
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -30,6 +31,8 @@ import (
 type fakeState struct {
 	baseURL           string
 	jwt               string
+	sak               string
+	setJWTErr         error
 	agentUUID         string
 	nodeGroup         string
 	computeZone       string
@@ -60,8 +63,14 @@ func (f *fakeState) GetJWT(context.Context) (string, bool, error) {
 	}
 	return f.jwt, f.jwt != "", nil
 }
-func (f *fakeState) SetJWT(context.Context, string) error         { return nil }
-func (f *fakeState) GetSAK(context.Context) (string, bool, error) { return "", false, nil }
+func (f *fakeState) SetJWT(_ context.Context, value string) error {
+	if f.setJWTErr != nil {
+		return f.setJWTErr
+	}
+	f.jwt = value
+	return nil
+}
+func (f *fakeState) GetSAK(context.Context) (string, bool, error) { return f.sak, f.sak != "", nil }
 func (f *fakeState) SetSAK(context.Context, string) error         { return nil }
 func (f *fakeState) GetAgentUUID(context.Context) (string, bool, error) {
 	if f.err != nil {
@@ -149,9 +158,16 @@ type fakeClient struct {
 	jwt       string
 	resp      *backendclient.NodeUpsertResponse
 	err       error
+	enrollFn  func(string) (string, error)
+	upsertFn  func(string) (*backendclient.NodeUpsertResponse, error)
 }
 
-func (f *fakeClient) Enroll(context.Context, string) (string, error) { return "", nil }
+func (f *fakeClient) Enroll(_ context.Context, sak string) (string, error) {
+	if f.enrollFn != nil {
+		return f.enrollFn(sak)
+	}
+	return "", nil
+}
 func (f *fakeClient) GetNonce(context.Context, string, string) (*backendclient.NonceResponse, error) {
 	return nil, nil
 }
@@ -162,10 +178,125 @@ func (f *fakeClient) UpsertNode(_ context.Context, agentUUID string, req *backen
 	f.agentUUID = agentUUID
 	f.req = req
 	f.jwt = jwt
+	if f.upsertFn != nil {
+		return f.upsertFn(jwt)
+	}
 	if f.resp == nil && f.err == nil {
 		f.resp = &backendclient.NodeUpsertResponse{}
 	}
 	return f.resp, f.err
+}
+
+func TestBackendSinkRecoversExpiredJWT(t *testing.T) {
+	unauthorized := &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
+	for _, tc := range []struct {
+		name       string
+		sak        string
+		enrollErr  error
+		setErr     error
+		retryErr   error
+		wantCalls  int
+		wantEnroll int
+		wantJWT    string
+		wantError  bool
+	}{
+		{name: "refresh and retry", sak: "sak", wantCalls: 2, wantEnroll: 1, wantJWT: "fresh"},
+		{name: "missing enrollment credential", wantCalls: 1, wantJWT: "expired", wantError: true},
+		{name: "refresh fails", sak: "sak", enrollErr: errors.New("enrollment failed"), wantCalls: 1, wantEnroll: 1, wantJWT: "expired", wantError: true},
+		{name: "persistence fails", sak: "sak", setErr: errors.New("write failed"), wantCalls: 1, wantEnroll: 1, wantJWT: "expired", wantError: true},
+		{name: "retry unauthorized", sak: "sak", retryErr: unauthorized, wantCalls: 2, wantEnroll: 1, wantJWT: "fresh", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &fakeState{baseURL: "https://example.com", jwt: "expired", sak: tc.sak, agentUUID: "node-1", setJWTErr: tc.setErr}
+			calls, enrolls := 0, 0
+			client := &fakeClient{}
+			client.upsertFn = func(jwt string) (*backendclient.NodeUpsertResponse, error) {
+				calls++
+				if calls == 1 {
+					require.Equal(t, "expired", jwt)
+					return nil, unauthorized
+				}
+				require.Equal(t, "fresh", jwt)
+				return &backendclient.NodeUpsertResponse{}, tc.retryErr
+			}
+			client.enrollFn = func(sak string) (string, error) {
+				enrolls++
+				require.Equal(t, "sak", sak)
+				return "fresh", tc.enrollErr
+			}
+			s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
+			err := s.Export(context.Background(), &inventory.Snapshot{})
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantCalls, calls)
+			require.Equal(t, tc.wantEnroll, enrolls)
+			require.Equal(t, tc.wantJWT, state.jwt)
+		})
+	}
+}
+
+func TestBackendSinkUsesConcurrentlyRefreshedJWT(t *testing.T) {
+	state := &fakeState{baseURL: "https://example.com", jwt: "expired", agentUUID: "node-1"}
+	calls := 0
+	client := &fakeClient{upsertFn: func(jwt string) (*backendclient.NodeUpsertResponse, error) {
+		calls++
+		if calls == 1 {
+			require.Equal(t, "expired", jwt)
+			state.jwt = "already-refreshed"
+			return nil, &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
+		}
+		require.Equal(t, "already-refreshed", jwt)
+		return &backendclient.NodeUpsertResponse{}, nil
+	}}
+	s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
+	require.NoError(t, s.Export(context.Background(), &inventory.Snapshot{}))
+	require.Equal(t, 2, calls)
+}
+
+func TestBackendSinkDoesNotRefreshForOtherErrors(t *testing.T) {
+	state := &fakeState{baseURL: "https://example.com", jwt: "valid", sak: "sak", agentUUID: "node-1"}
+	calls := 0
+	client := &fakeClient{upsertFn: func(string) (*backendclient.NodeUpsertResponse, error) {
+		calls++
+		return nil, &backendclient.HTTPStatusError{StatusCode: http.StatusForbidden}
+	}, enrollFn: func(string) (string, error) {
+		t.Fatal("unexpected enrollment")
+		return "", nil
+	}}
+	s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
+	require.Error(t, s.Export(context.Background(), &inventory.Snapshot{}))
+	require.Equal(t, 1, calls)
+	require.Equal(t, "valid", state.jwt)
+}
+
+func TestBackendSinkRetriesRecoveryOnNextExport(t *testing.T) {
+	state := &fakeState{baseURL: "https://example.com", jwt: "expired", sak: "sak", agentUUID: "node-1"}
+	enrolls := 0
+	client := &fakeClient{
+		upsertFn: func(jwt string) (*backendclient.NodeUpsertResponse, error) {
+			if jwt == "expired" {
+				return nil, &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
+			}
+			require.Equal(t, "fresh", jwt)
+			return &backendclient.NodeUpsertResponse{}, nil
+		},
+		enrollFn: func(string) (string, error) {
+			enrolls++
+			if enrolls == 1 {
+				return "", errors.New("temporarily unavailable")
+			}
+			return "fresh", nil
+		},
+	}
+	s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
+	require.Error(t, s.Export(context.Background(), &inventory.Snapshot{}))
+	require.Equal(t, "expired", state.jwt)
+	require.NoError(t, s.Export(context.Background(), &inventory.Snapshot{}))
+	require.Equal(t, "fresh", state.jwt)
+	require.Equal(t, 2, enrolls)
 }
 
 func TestBackendSinkExportNotReady(t *testing.T) {
