@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 )
 
@@ -92,7 +93,20 @@ func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string
 	if err != nil {
 		return "", time.Time{}, "", err
 	}
-	return NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, jwt)
+	var nonce, responseJWT string
+	var ts time.Time
+	usedJWT, err := backendauth.Retry(ctx, p.factory.state, client, jwt, func(token string) error {
+		var requestErr error
+		nonce, ts, responseJWT, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, token)
+		return requestErr
+	})
+	if err != nil {
+		return "", time.Time{}, "", err
+	}
+	if responseJWT == "" && usedJWT != jwt {
+		responseJWT = usedJWT
+	}
+	return nonce, ts, responseJWT, nil
 }
 
 type stateSubmitter struct {
@@ -127,5 +141,8 @@ func (s *stateSubmitter) Submit(ctx context.Context, result *Result, jwt string)
 	if err != nil {
 		return err
 	}
-	return NewBackendSubmitter(client).Submit(ctx, result, jwt)
+	_, err = backendauth.Retry(ctx, s.factory.state, client, jwt, func(token string) error {
+		return NewBackendSubmitter(client).Submit(ctx, result, token)
+	})
+	return err
 }

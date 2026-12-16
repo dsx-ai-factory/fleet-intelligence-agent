@@ -199,8 +199,9 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           env:
+            {{- $autoGateway := and (include "fleet-intelligence-agent.gatewayEnabled" .) (not (default "" .Values.env.FLEETINT_COLLECTOR_ENDPOINT)) }}
             {{- range $name, $value := .Values.env }}
-            {{- if ne (toString $value) "" }}
+            {{- if and (ne (toString $value) "") (not (and $autoGateway (eq $name "NO_PROXY"))) }}
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
@@ -211,9 +212,12 @@ spec:
                   fieldPath: spec.nodeName
             - name: IS_RUNTIME_K8S
               value: "true"
-            {{- if .Values.otelGateway.enabled }}
+            {{- if $autoGateway }}
             - name: FLEETINT_COLLECTOR_ENDPOINT
               value: {{ printf "http://%s-otel-gateway:%d" (include "fleet-intelligence-agent.fullname" .) (int .Values.otelGateway.service.port) | quote }}
+            - name: NO_PROXY
+              {{- $noProxy := default .Values.env.no_proxy .Values.env.NO_PROXY | default "" }}
+              value: {{ printf "%s%s%s-otel-gateway" $noProxy (ternary "," "" (ne $noProxy "")) (include "fleet-intelligence-agent.fullname" .) | quote }}
             {{- end }}
           ports:
             - name: http

@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/NVIDIA/fleet-intelligence-sdk/components"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/eventstore"
+	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 	pkgmetadata "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metadata"
 	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
 
@@ -750,6 +752,42 @@ func TestExportToHTTP(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+}
+
+func TestExportToHTTPMissingAuthWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		collectorEndpoint string
+		token             string
+		wantWarning       bool
+	}{
+		{name: "direct without token", wantWarning: true},
+		{name: "direct with token", token: "token"},
+		{name: "gateway without token", collectorEndpoint: "http://gateway:4318"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "agent.log")
+			cfg := log.DefaultLoggerConfig()
+			cfg.OutputPaths = []string{logFile}
+			oldLogger := log.Logger
+			log.Logger = log.CreateLoggerWithConfig(cfg)
+			t.Cleanup(func() { log.Logger = oldLogger })
+
+			mockWriter := &MockHTTPWriter{}
+			mockWriter.On("Send", mock.Anything, mock.Anything, "http://endpoint/metrics", "", 0, tc.token).Return("", nil).Once()
+			exporter := &healthExporter{
+				options: &exporterOptions{config: &config.HealthExporterConfig{
+					MetricsEndpoint: "http://endpoint/metrics", CollectorEndpoint: tc.collectorEndpoint, AuthToken: tc.token,
+				}},
+				httpWriter: mockWriter,
+			}
+			require.NoError(t, exporter.exportToHTTP(context.Background(), &collector.HealthData{}))
+			mockWriter.AssertExpectations(t)
+			output, err := os.ReadFile(logFile)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantWarning, strings.Contains(string(output), "No auth token configured"))
+		})
+	}
 }
 
 // TestExportNow tests the ExportNow function
@@ -1565,6 +1603,76 @@ func TestExportToHTTPPersistsTokenOnPartialFailure(t *testing.T) {
 	assert.Equal(t, "refreshed-token", storedToken, "token should be persisted to database")
 
 	mockHTTPWriter.AssertExpectations(t)
+	require.NoError(t, exporter.Stop())
+}
+
+func TestCollectorExportDoesNotPersistReturnedToken(t *testing.T) {
+	ctx := context.Background()
+	db := setupTestDB(t)
+	defer db.Close()
+	require.NoError(t, pkgmetadata.SetMetadata(ctx, db, pkgmetadata.MetadataKeyToken, "stored-agent-token"))
+	cfg := &config.HealthExporterConfig{
+		Interval:          metav1.Duration{Duration: time.Minute},
+		Timeout:           metav1.Duration{Duration: 30 * time.Second},
+		CollectorEndpoint: "http://collector:4318",
+		MetricsEndpoint:   "http://collector:4318/v1/metrics",
+		AuthToken:         "stored-agent-token",
+	}
+	exporter, err := New(ctx, WithConfig(cfg), WithDatabaseConnections(db, db), WithMachineID("test-machine"))
+	require.NoError(t, err)
+	he := exporter.(*healthExporter)
+	mockWriter := &MockHTTPWriter{}
+	mockWriter.On("Send", mock.Anything, mock.Anything, cfg.MetricsEndpoint, cfg.LogsEndpoint, cfg.RetryMaxAttempts, "").Return("collector-supplied-token", assert.AnError).Once()
+	he.httpWriter = mockWriter
+	require.ErrorIs(t, he.exportToHTTP(ctx, &collector.HealthData{}), assert.AnError)
+	stored, err := pkgmetadata.ReadMetadata(ctx, db, pkgmetadata.MetadataKeyToken)
+	require.NoError(t, err)
+	assert.Equal(t, "stored-agent-token", stored)
+	assert.Equal(t, "stored-agent-token", cfg.AuthToken)
+	mockWriter.AssertExpectations(t)
+	require.NoError(t, exporter.Stop())
+}
+
+func TestCollectorExportProtectsStoredJWTFromCollectorResponses(t *testing.T) {
+	var requests atomic.Int32
+	var reject atomic.Bool
+	reject.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Authorization"))
+		w.Header().Set("jwt_assertion", "collector-supplied-token")
+		requests.Add(1)
+		if reject.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	db := setupTestDB(t)
+	defer db.Close()
+	require.NoError(t, pkgmetadata.SetMetadata(ctx, db, pkgmetadata.MetadataKeyToken, "stored-agent-token"))
+	cfg := &config.HealthExporterConfig{
+		Interval:          metav1.Duration{Duration: time.Minute},
+		Timeout:           metav1.Duration{Duration: 30 * time.Second},
+		CollectorEndpoint: server.URL,
+		AuthToken:         "stored-agent-token",
+		RetryMaxAttempts:  3,
+	}
+	exporter, err := New(ctx, WithConfig(cfg), WithDatabaseConnections(db, db), WithMachineID("test-machine"))
+	require.NoError(t, err)
+	he := exporter.(*healthExporter)
+	he.refreshConfigFromMetadata(ctx)
+	data := &collector.HealthData{MachineID: "test-machine", Timestamp: time.Now(), Metrics: []pkgmetrics.Metric{{Name: "test_metric", Value: 42, UnixMilliseconds: time.Now().UnixMilli()}}}
+	require.Error(t, he.exportToHTTP(ctx, data))
+	assert.Equal(t, int32(2), requests.Load(), "one request per signal; a collector 401 must not trigger a JWT-bearing retry")
+	reject.Store(false)
+	require.NoError(t, he.exportToHTTP(ctx, data))
+	assert.Equal(t, int32(4), requests.Load())
+	stored, err := pkgmetadata.ReadMetadata(ctx, db, pkgmetadata.MetadataKeyToken)
+	require.NoError(t, err)
+	assert.Equal(t, "stored-agent-token", stored)
+	assert.Empty(t, cfg.AuthToken)
 	require.NoError(t, exporter.Stop())
 }
 

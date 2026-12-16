@@ -23,6 +23,7 @@ import (
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory/mapper"
@@ -102,7 +103,12 @@ func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) erro
 	}
 	outbound.LogIssues("inventory-backend-sink", "NodeUpsertRequest", outbound.ValidateNodeUpsertRequest(req), "agent_uuid", agentUUID)
 
-	resp, err := client.UpsertNode(ctx, agentUUID, req, jwt)
+	var resp *backendclient.NodeUpsertResponse
+	_, err = backendauth.Retry(ctx, s.state, client, jwt, func(token string) error {
+		var requestErr error
+		resp, requestErr = client.UpsertNode(ctx, agentUUID, req, token)
+		return requestErr
+	})
 	if err != nil {
 		return err
 	}

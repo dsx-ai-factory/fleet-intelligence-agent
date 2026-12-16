@@ -77,6 +77,7 @@ type httpWriter struct {
 	httpClient     *http.Client
 	otlpConverter  converter.OTLPConverter
 	jwtRefreshFunc JWTRefreshFunc
+	collectorMode  bool
 }
 
 // NewHTTPWriter creates a new HTTP writer
@@ -85,6 +86,11 @@ func NewHTTPWriter(httpClient *http.Client, otlpConverter converter.OTLPConverte
 		httpClient:    httpClient,
 		otlpConverter: otlpConverter,
 	}
+}
+
+// NewCollectorHTTPWriter creates a writer that never exchanges agent JWTs with a collector.
+func NewCollectorHTTPWriter(httpClient *http.Client, otlpConverter converter.OTLPConverter) HTTPWriter {
+	return &httpWriter{httpClient: httpClient, otlpConverter: otlpConverter, collectorMode: true}
 }
 
 // SetJWTRefreshFunc sets the JWT refresh function
@@ -96,6 +102,9 @@ func (w *httpWriter) SetJWTRefreshFunc(refreshFunc JWTRefreshFunc) {
 func (w *httpWriter) Send(ctx context.Context, data *collector.HealthData, metricsEndpoint string, logsEndpoint string, maxRetries int, authToken string) (string, error) {
 	if data == nil {
 		return "", fmt.Errorf("nil HealthData")
+	}
+	if w.collectorMode {
+		authToken = ""
 	}
 
 	// Convert to OTLP format
@@ -180,7 +189,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 		lastErr = err
 
 		// Check if this is a 401 Unauthorized error and we haven't tried JWT refresh yet
-		if w.isUnauthorizedError(err) && !jwtRefreshAttempted && w.jwtRefreshFunc != nil {
+		if !w.collectorMode && w.isUnauthorizedError(err) && !jwtRefreshAttempted && w.jwtRefreshFunc != nil {
 			log.Logger.Infow("Received 401 Unauthorized, attempting JWT token refresh",
 				"data_type", dataType,
 				"collection_id", collectionID,
@@ -274,7 +283,7 @@ func (w *httpWriter) sendOTLPRequest(ctx context.Context, reqData []byte, dataTy
 	req.Header.Set("X-Collection-ID", collectionID)
 	req.Header.Set("X-Agent-Mode", "direct-inventory-write")
 
-	if authToken != "" {
+	if !w.collectorMode && authToken != "" {
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", authToken))
 	}
 
@@ -312,7 +321,7 @@ func (w *httpWriter) sendOTLPRequest(ctx context.Context, reqData []byte, dataTy
 
 	// Check for JWT token refresh in response headers
 	var newToken string
-	if headerToken := resp.Header.Get("jwt_assertion"); headerToken != "" {
+	if headerToken := resp.Header.Get("jwt_assertion"); !w.collectorMode && headerToken != "" {
 		newToken = headerToken
 		log.Logger.Infow("Received refreshed JWT token from response header",
 			"endpoint", endpoint,

@@ -34,9 +34,11 @@ type Config struct {
 	// requests. Required to pass the API gateway that sits in front of the backend
 	// receiver. The customer identity is derived by the backend from the SAK and
 	// embedded in the returned JWT's assertion.customer_id claim.
-	// Injected from a Kubernetes Secret via environment variable. Leading and
-	// trailing whitespace is ignored; whitespace-only values are rejected.
+	// Leading and trailing whitespace is ignored; whitespace-only values are rejected.
 	SAKToken configopaque.String `mapstructure:"sak_token"`
+
+	// SAKTokenFile is reread for each enrollment, allowing projected Secret rotation.
+	SAKTokenFile string `mapstructure:"sak_token_file"`
 
 	// TLS configures certificate verification for the enrollment endpoint.
 	TLS configtls.ClientConfig `mapstructure:"tls"`
@@ -53,8 +55,11 @@ func (c *Config) Validate() error {
 	if endpoint.User != nil || endpoint.Fragment != "" {
 		return fmt.Errorf("sakauth: enroll_endpoint must not contain credentials or a fragment")
 	}
-	if strings.TrimSpace(string(c.SAKToken)) == "" {
+	if strings.TrimSpace(string(c.SAKToken)) == "" && strings.TrimSpace(c.SAKTokenFile) == "" {
 		return fmt.Errorf("sakauth: sak_token is required")
+	}
+	if strings.TrimSpace(string(c.SAKToken)) != "" && strings.TrimSpace(c.SAKTokenFile) != "" {
+		return fmt.Errorf("sakauth: configure only one of sak_token and sak_token_file")
 	}
 	if c.TLS.Insecure {
 		return fmt.Errorf("sakauth: tls.insecure is not allowed; enroll_endpoint must use HTTPS")

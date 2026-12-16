@@ -53,6 +53,7 @@ Common values (defaults from `values.yaml`):
 | `env.FLEETINT_ATTESTATION_INTERVAL` | `"24h"` | Attestation interval override. Minimum: `5m`. |
 | `env.HTTP_PROXY` | `""` | Optional HTTP proxy for outbound requests. |
 | `env.HTTPS_PROXY` | `""` | Optional HTTPS proxy for outbound requests. |
+| `env.NO_PROXY` | unset | Hosts that bypass the proxy; the chart appends its gateway Service hostname when using the automatic gateway endpoint. |
 | `logLevel` | `warn` | Log level. |
 | `listenAddress` | `127.0.0.1:15133` | Listen address. |
 | `retentionPeriod` | `24h` | Retention period for stored metrics and events. |
@@ -90,6 +91,7 @@ Common values (defaults from `values.yaml`):
 | `otelGateway.resources.requests.memory` | `256Mi` | Memory request per gateway pod. |
 | `otelGateway.resources.limits.memory` | `1Gi` | Memory limit per gateway pod. |
 | `otelGateway.annotations` | `{}` | Gateway Deployment annotations. |
+| `otelGateway.tolerations` | `[]` | Gateway pod tolerations, independent of the agent's tolerations. |
 | `otelGateway.podLabels` | `{}` | Gateway pod labels. |
 | `otelGateway.podAnnotations` | `{}` | Gateway pod annotations. |
 | `otelGateway.service.annotations` | `{}` | Gateway Service annotations. |
