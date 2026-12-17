@@ -148,14 +148,17 @@ func (m *Manager) token(ctx context.Context, s *session, rejected string) (strin
 	return s.jwt, nil
 }
 
-// IsEnrolled checks the current configuration without acquiring a JWT. Errors
-// reading enrollment must not silently downgrade an enrolled request to plain HTTP.
-func (m *Manager) IsEnrolled(ctx context.Context) (bool, error) {
-	_, err := m.getSession(ctx)
+// BackendBaseURL returns the endpoint and enrollment status from one session
+// snapshot without acquiring a JWT. Read errors must not downgrade authentication.
+func (m *Manager) BackendBaseURL(ctx context.Context) (string, bool, error) {
+	s, err := m.getSession(ctx)
 	if errors.Is(err, ErrNotEnrolled) {
-		return false, nil
+		return "", false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return "", false, err
+	}
+	return s.enrollment.BaseURL, true, nil
 }
 
 // GetJWT obtains a JWT on demand, including after restart. Persisted JWTs are

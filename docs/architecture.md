@@ -142,9 +142,10 @@ requiring the SAK for every renewal is a separate backend protocol change.
 
 For standalone telemetry without enrollment, the exporter uses its configured
 token or sends without authentication. It checks enrollment before each upload,
-so enrollment and unenrollment take effect without a restart. Explicit standalone
-endpoints are preserved while enrollment metadata temporarily supplies backend
-URLs. Errors reading enrollment stop the upload rather than silently switching
+so enrollment and unenrollment take effect without a restart. One enrollment
+snapshot selects managed authentication and its backend destinations together.
+Standalone tokens are sent only to the explicitly configured standalone endpoints,
+even when an earlier metadata read populated backend URLs before unenrollment. Errors reading enrollment stop the upload rather than silently switching
 authentication modes.
 
 When telemetry uses the OTel gateway, the gateway owns its backend JWT; agents do

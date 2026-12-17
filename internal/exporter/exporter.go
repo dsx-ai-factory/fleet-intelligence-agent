@@ -238,24 +238,46 @@ func (e *healthExporter) exportToFile(data *collector.HealthData) error {
 
 // exportToHTTP sends health data via HTTP
 func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.HealthData) error {
-	// Skip export if no endpoints are configured
-	if e.options.config.MetricsEndpoint == "" && e.options.config.LogsEndpoint == "" {
-		log.Logger.Infow("No endpoints configured, skipping HTTP export")
-		return nil
-	}
-
 	collectorMode := strings.TrimRight(e.options.config.CollectorEndpoint, "/") != ""
 	httpWriter := e.httpWriter
 	managed := false
-	if !collectorMode && e.options.auth != nil {
-		var err error
-		managed, err = e.options.auth.IsEnrolled(ctx)
+	// Plain HTTP may use only the explicitly configured standalone destinations,
+	// never URLs populated by an earlier enrollment metadata read.
+	metricsEndpoint, logsEndpoint := e.configuredMetricsEndpoint, e.configuredLogsEndpoint
+	if collectorMode {
+		metricsEndpoint, logsEndpoint = e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint
+	} else if e.options.auth != nil {
+		baseURL, enrolled, err := e.options.auth.BackendBaseURL(ctx)
 		if err != nil {
 			return fmt.Errorf("read telemetry enrollment: %w", err)
 		}
+		managed = enrolled
 		if managed {
 			httpWriter = e.managedHTTPWriter
+			base, err := endpoint.ValidateBackendEndpoint(baseURL)
+			if err != nil {
+				return fmt.Errorf("validate telemetry backend: %w", err)
+			}
+			metricsEndpoint, logsEndpoint = "", ""
+			// Preserve which signals are enabled, but derive their destinations from
+			// the same snapshot that selected managed authentication.
+			if e.options.config.MetricsEndpoint != "" {
+				metricsEndpoint, err = endpoint.JoinPath(base, "api", "v1", "health", "metrics")
+				if err != nil {
+					return fmt.Errorf("derive metrics endpoint: %w", err)
+				}
+			}
+			if e.options.config.LogsEndpoint != "" {
+				logsEndpoint, err = endpoint.JoinPath(base, "api", "v1", "health", "logs")
+				if err != nil {
+					return fmt.Errorf("derive logs endpoint: %w", err)
+				}
+			}
 		}
+	}
+	if metricsEndpoint == "" && logsEndpoint == "" {
+		log.Logger.Infow("No endpoints configured, skipping HTTP export")
+		return nil
 	}
 	if e.options.config.AuthToken == "" && !collectorMode && !managed {
 		log.Logger.Warnw("No auth token configured, exporting without authentication")
@@ -265,7 +287,7 @@ func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.Healt
 	if collectorMode || managed {
 		authToken = ""
 	}
-	newToken, sendErr := httpWriter.Send(ctx, data, e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint, e.options.config.RetryMaxAttempts, authToken)
+	newToken, sendErr := httpWriter.Send(ctx, data, metricsEndpoint, logsEndpoint, e.options.config.RetryMaxAttempts, authToken)
 
 	// Explicit standalone tokens may rotate in memory. Enrolled requests use
 	// the shared manager's transport and never copy JWTs into config or SQLite.
