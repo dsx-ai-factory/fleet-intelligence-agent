@@ -93,10 +93,9 @@ func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	ctx = backendauth.WithJWTRefresh(ctx, p.factory.state)
 	var nonce string
 	var ts time.Time
-	_, err = backendauth.Retry(ctx, p.factory.state, client, jwt, func(token string) error {
+	_, err = backendauth.Retry(ctx, p.factory.state, client, jwt, func(ctx context.Context, token string) error {
 		var requestErr error
 		nonce, ts, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, token)
 		return requestErr
@@ -136,8 +135,7 @@ func (s *stateSubmitter) Submit(ctx context.Context, result *Result, jwt string)
 	if err != nil {
 		return err
 	}
-	ctx = backendauth.WithJWTRefresh(ctx, s.factory.state)
-	_, err = backendauth.Retry(ctx, s.factory.state, client, jwt, func(token string) error {
+	_, err = backendauth.Retry(ctx, s.factory.state, client, jwt, func(ctx context.Context, token string) error {
 		return NewBackendSubmitter(client).Submit(ctx, result, token)
 	})
 	return err

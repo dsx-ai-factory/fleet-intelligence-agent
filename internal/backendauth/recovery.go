@@ -29,9 +29,9 @@ import (
 // Serialize recovery within the agent process, even when workflows have distinct state handles.
 var recoveryLock = make(chan struct{}, 1)
 
-// WithJWTRefresh persists header and legacy nonce-body refreshes independently
+// withJWTRefresh persists header and legacy nonce-body refreshes independently
 // of telemetry. Serialize with recovery and ignore responses using an older JWT.
-func WithJWTRefresh(ctx context.Context, state agentstate.State) context.Context {
+func withJWTRefresh(ctx context.Context, state agentstate.State) context.Context {
 	return backendclient.WithJWTRefresh(ctx, func(ctx context.Context, requestJWT, refreshedJWT string) error {
 		select {
 		case recoveryLock <- struct{}{}:
@@ -50,9 +50,11 @@ func WithJWTRefresh(ctx context.Context, state agentstate.State) context.Context
 	})
 }
 
-// Retry calls request once and retries a backend 401 once with a recovered JWT.
+// Retry installs JWT refresh handling for every request and retries a backend
+// 401 once with a recovered JWT. The callback must use the supplied context.
 // It returns the token used for the final request, including on retry failure.
-func Retry(ctx context.Context, state agentstate.State, client backendclient.Client, jwt string, request func(string) error) (string, error) {
+func Retry(ctx context.Context, state agentstate.State, client backendclient.Client, jwt string, request func(context.Context, string) error) (string, error) {
+	ctx = withJWTRefresh(ctx, state)
 	// A nonce response or another workflow may have refreshed the shared token
 	// since the caller read it. Use that token without an avoidable 401.
 	if current, ok, err := state.GetJWT(ctx); err != nil {
@@ -60,7 +62,7 @@ func Retry(ctx context.Context, state agentstate.State, client backendclient.Cli
 	} else if ok && current != "" {
 		jwt = current
 	}
-	err := request(jwt)
+	err := request(ctx, jwt)
 	var status *backendclient.HTTPStatusError
 	if !errors.As(err, &status) || status.StatusCode != http.StatusUnauthorized {
 		return jwt, err
@@ -69,7 +71,7 @@ func Retry(ctx context.Context, state agentstate.State, client backendclient.Cli
 	if err != nil {
 		return jwt, err
 	}
-	return token, request(token)
+	return token, request(ctx, token)
 }
 
 func recoverJWT(ctx context.Context, state agentstate.State, client backendclient.Client, rejected string) (string, error) {

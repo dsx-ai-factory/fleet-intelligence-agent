@@ -124,6 +124,8 @@ including `403`, do not trigger re-enrollment. The existing nonce response's
 headers. Once a header or another request has updated the stored JWT, an older
 nonce-body token cannot replace it. The attestation manager receives only the
 nonce and its timestamp; JWT persistence belongs to shared authentication handling.
+Inventory, nonce, and attestation use one authentication wrapper that installs
+refresh handling and performs 401 recovery for both the initial request and replay.
 
 Direct telemetry export handles refresh headers and re-enrollment for both
 metrics and logs, including uploads that contain only logs. A JWT obtained while

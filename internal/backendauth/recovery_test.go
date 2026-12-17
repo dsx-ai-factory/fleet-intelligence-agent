@@ -35,16 +35,22 @@ import (
 
 type testState struct {
 	agentstate.State
-	mu     sync.Mutex
-	jwt    string
-	getErr error
-	setErr error
+	mu          sync.Mutex
+	jwt         string
+	getErr      error
+	getErrAfter int
+	reads       int
+	setErr      error
 }
 
 func (s *testState) GetJWT(context.Context) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.jwt, true, s.getErr
+	s.reads++
+	if s.reads > s.getErrAfter {
+		return s.jwt, true, s.getErr
+	}
+	return s.jwt, true, nil
 }
 func (s *testState) SetJWT(_ context.Context, v string) error {
 	s.mu.Lock()
@@ -77,7 +83,7 @@ func TestConcurrentBackendRecovery(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := Retry(context.Background(), state, client, "expired", func(token string) error {
+			_, err := Retry(context.Background(), state, client, "expired", func(_ context.Context, token string) error {
 				if token == "expired" {
 					return &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
 				}
@@ -128,8 +134,8 @@ func TestWorkflowResponseRefresh(t *testing.T) {
 				baseURL, err := url.Parse(server.URL)
 				require.NoError(t, err)
 				client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-				ctx := WithJWTRefresh(context.Background(), state)
-				_, err = Retry(ctx, state, client, "initial", func(jwt string) error {
+				ctx := context.Background()
+				_, err = Retry(ctx, state, client, "initial", func(ctx context.Context, jwt string) error {
 					switch operation {
 					case "inventory":
 						_, err := client.UpsertNode(ctx, "node", &backendclient.NodeUpsertRequest{}, jwt)
@@ -156,7 +162,7 @@ func TestWorkflowResponseRefresh(t *testing.T) {
 }
 
 func TestLateResponseDoesNotOverwriteSharedJWT(t *testing.T) {
-	state := &testState{jwt: "newer"}
+	state := &testState{jwt: "older"}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("jwt_assertion", "late")
 		_, _ = w.Write([]byte(`{"nodeGroup":"group","computeZone":"zone"}`))
@@ -165,8 +171,15 @@ func TestLateResponseDoesNotOverwriteSharedJWT(t *testing.T) {
 	baseURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
 	client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-	ctx := WithJWTRefresh(context.Background(), state)
-	_, err = client.UpsertNode(ctx, "node", &backendclient.NodeUpsertRequest{}, "older")
+	ctx := context.Background()
+	_, err = Retry(ctx, state, client, "older", func(ctx context.Context, jwt string) error {
+		// Another workflow updates state while this request is in flight.
+		if err := state.SetJWT(ctx, "newer"); err != nil {
+			return err
+		}
+		_, err := client.UpsertNode(ctx, "node", &backendclient.NodeUpsertRequest{}, jwt)
+		return err
+	})
 	require.NoError(t, err)
 	jwt, _, _ := state.GetJWT(ctx)
 	require.Equal(t, "newer", jwt)
@@ -184,8 +197,11 @@ func TestWorkflowIgnoresRefreshHeaderOnFailure(t *testing.T) {
 			baseURL, err := url.Parse(server.URL)
 			require.NoError(t, err)
 			client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-			ctx := WithJWTRefresh(context.Background(), state)
-			require.Error(t, client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, "initial"))
+			ctx := context.Background()
+			_, err = Retry(ctx, state, client, "initial", func(ctx context.Context, jwt string) error {
+				return client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, jwt)
+			})
+			require.Error(t, err)
 			jwt, _, _ := state.GetJWT(ctx)
 			require.Equal(t, "initial", jwt)
 		})
@@ -193,14 +209,17 @@ func TestWorkflowIgnoresRefreshHeaderOnFailure(t *testing.T) {
 }
 
 func TestJWTRefreshPropagatesStateErrors(t *testing.T) {
-	for _, failRead := range []bool{false, true} {
-		t.Run(fmt.Sprintf("read failure=%t", failRead), func(t *testing.T) {
+	for _, failure := range []string{"initial read", "header read", "header write"} {
+		t.Run(failure, func(t *testing.T) {
 			sentinel := errors.New("state unavailable")
 			state := &testState{jwt: "initial"}
-			if failRead {
-				state.getErr = sentinel
-			} else {
+			if failure == "header write" {
 				state.setErr = sentinel
+			} else {
+				state.getErr = sentinel
+				if failure == "header read" {
+					state.getErrAfter = 1
+				}
 			}
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("jwt_assertion", "fresh")
@@ -210,23 +229,20 @@ func TestJWTRefreshPropagatesStateErrors(t *testing.T) {
 			baseURL, err := url.Parse(server.URL)
 			require.NoError(t, err)
 			client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-			ctx := WithJWTRefresh(context.Background(), state)
-			err = client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, "initial")
+			_, err = Retry(context.Background(), state, client, "initial", func(ctx context.Context, jwt string) error {
+				if failure == "initial read" {
+					t.Error("request must not run when credential lookup fails")
+				}
+				return client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, jwt)
+			})
 			require.ErrorIs(t, err, sentinel)
 			require.Equal(t, "initial", state.jwt)
-			if failRead {
-				_, err = Retry(ctx, state, client, "initial", func(string) error {
-					t.Error("request must not run when credential lookup fails")
-					return nil
-				})
-				require.ErrorIs(t, err, sentinel)
-			}
 		})
 	}
 }
 
 func TestLateNonceBodyDoesNotOverwriteSharedJWT(t *testing.T) {
-	state := &testState{jwt: "newer-jwt"}
+	state := &testState{jwt: "older-request-jwt"}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"nonce":"nonce","jwtAssertion":"late-body-jwt"}`))
 	}))
@@ -234,8 +250,14 @@ func TestLateNonceBodyDoesNotOverwriteSharedJWT(t *testing.T) {
 	baseURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
 	client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-	ctx := WithJWTRefresh(context.Background(), state)
-	_, err = client.GetNonce(ctx, "node", "older-request-jwt")
+	ctx := context.Background()
+	_, err = Retry(ctx, state, client, "older-request-jwt", func(ctx context.Context, jwt string) error {
+		if err := state.SetJWT(ctx, "newer-jwt"); err != nil {
+			return err
+		}
+		_, err := client.GetNonce(ctx, "node", jwt)
+		return err
+	})
 	require.NoError(t, err)
 	jwt, _, err := state.GetJWT(ctx)
 	require.NoError(t, err)

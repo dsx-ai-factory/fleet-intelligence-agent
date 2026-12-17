@@ -103,9 +103,8 @@ func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) erro
 	}
 	outbound.LogIssues("inventory-backend-sink", "NodeUpsertRequest", outbound.ValidateNodeUpsertRequest(req), "agent_uuid", agentUUID)
 
-	ctx = backendauth.WithJWTRefresh(ctx, s.state)
 	var resp *backendclient.NodeUpsertResponse
-	_, err = backendauth.Retry(ctx, s.state, client, jwt, func(token string) error {
+	_, err = backendauth.Retry(ctx, s.state, client, jwt, func(ctx context.Context, token string) error {
 		var requestErr error
 		resp, requestErr = client.UpsertNode(ctx, agentUUID, req, token)
 		return requestErr
