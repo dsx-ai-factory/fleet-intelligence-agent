@@ -88,36 +88,38 @@ func NewStateNonceProvider(state agentstate.State) NonceProvider {
 	return &stateNonceProvider{factory: &stateBackendClientFactory{state: state}}
 }
 
-func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string) (string, time.Time, string, error) {
+func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, callerJWT string) (string, time.Time, string, error) {
 	client, err := p.factory.client(ctx)
 	if err != nil {
 		return "", time.Time{}, "", err
 	}
 	ctx = backendauth.WithJWTRefresh(ctx, p.factory.state)
-	var nonce, responseJWT string
+	var nonce, nonceBodyJWT string
 	var ts time.Time
-	usedJWT, err := backendauth.Retry(ctx, p.factory.state, client, jwt, func(token string) error {
+	nonceRequestJWT, err := backendauth.Retry(ctx, p.factory.state, client, callerJWT, func(requestJWT string) error {
 		var requestErr error
-		nonce, ts, responseJWT, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, token)
+		nonce, ts, nonceBodyJWT, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, requestJWT)
 		return requestErr
 	})
 	if err != nil {
 		return "", time.Time{}, "", err
 	}
-	// Header refreshes are already persisted by the callback. Return that
-	// accepted token rather than the JWT used for the request, otherwise the
-	// manager can overwrite it with the older enrollment/shared JWT. A token
-	// updated by another workflow also takes precedence over this response.
-	currentJWT, ok, err := p.factory.state.GetJWT(ctx)
+	// Prefer a JWT already persisted by a header refresh or another workflow.
+	// Returning an older request/body JWT would make the manager overwrite it.
+	persistedJWT, ok, err := p.factory.state.GetJWT(ctx)
 	if err != nil {
 		return "", time.Time{}, "", err
 	}
-	if ok && currentJWT != "" && currentJWT != usedJWT {
-		responseJWT = currentJWT
-	} else if responseJWT == "" && usedJWT != jwt {
-		responseJWT = usedJWT
+	if ok && persistedJWT != "" && persistedJWT != nonceRequestJWT {
+		return nonce, ts, persistedJWT, nil
 	}
-	return nonce, ts, responseJWT, nil
+	if nonceBodyJWT != "" {
+		return nonce, ts, nonceBodyJWT, nil
+	}
+	if nonceRequestJWT != callerJWT {
+		return nonce, ts, nonceRequestJWT, nil
+	}
+	return nonce, ts, "", nil
 }
 
 type stateSubmitter struct {
