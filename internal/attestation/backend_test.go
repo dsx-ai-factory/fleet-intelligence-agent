@@ -325,9 +325,9 @@ func TestManagerPreservesNonceRefresh(t *testing.T) {
 		{name: "re-enrollment and header", recover: true, header: "header-jwt", want: "header-jwt"},
 		{name: "shared JWT and header", shared: true, header: "header-jwt", want: "header-jwt"},
 		{name: "header takes precedence over body", recover: true, header: "header-jwt", body: "older-body-jwt", want: "header-jwt"},
-		{name: "legacy body", body: "body-jwt", want: "body-jwt"},
-		{name: "legacy body after recovery", recover: true, body: "body-jwt", want: "body-jwt"},
-		{name: "legacy body after shared update", shared: true, body: "body-jwt", want: "body-jwt"},
+		{name: "JSON body", body: "body-jwt", want: "body-jwt"},
+		{name: "JSON body after recovery", recover: true, body: "body-jwt", want: "body-jwt"},
+		{name: "JSON body after shared update", shared: true, body: "body-jwt", want: "body-jwt"},
 		{name: "re-enrollment without header", recover: true, want: "recovered-jwt"},
 		{name: "shared JWT without header", shared: true, want: "shared-jwt"},
 	} {

@@ -29,7 +29,7 @@ import (
 // Serialize recovery within the agent process, even when workflows have distinct state handles.
 var recoveryLock = make(chan struct{}, 1)
 
-// withJWTRefresh persists header and legacy nonce-body refreshes independently
+// withJWTRefresh persists header and nonce-body refreshes independently
 // of telemetry. Serialize with recovery and ignore responses using an older JWT.
 func withJWTRefresh(ctx context.Context, state agentstate.State) context.Context {
 	return backendclient.WithJWTRefresh(ctx, func(ctx context.Context, requestJWT, refreshedJWT string) error {

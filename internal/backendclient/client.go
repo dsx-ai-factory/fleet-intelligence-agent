@@ -48,7 +48,7 @@ type Client interface {
 
 type jwtRefreshKey struct{}
 
-// WithJWTRefresh observes header and legacy nonce-body JWT refreshes. The
+// WithJWTRefresh observes header and nonce-body JWT refreshes. The
 // handler receives the request's JWT so callers can reject late stale updates.
 // Enrollment responses are excluded: their bearer credential is a service key.
 func WithJWTRefresh(ctx context.Context, handler func(context.Context, string, string) error) context.Context {
@@ -159,7 +159,7 @@ func (c *client) GetNonce(ctx context.Context, agentUUID string, jwt string) (*N
 	if resp.Nonce == "" {
 		return nil, fmt.Errorf("nonce response missing nonce field")
 	}
-	// Legacy nonce responses carry their refresh in JSON. Send it through
+	// Nonce responses may also carry a refreshed JWT in JSON. Send it through
 	// the same auth handler as headers; that handler rejects stale updates,
 	// including a body token superseded by this response's header refresh.
 	if err := notifyJWTRefresh(ctx, jwt, resp.JWTAssertion); err != nil {
