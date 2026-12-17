@@ -255,18 +255,18 @@ func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.Healt
 	}
 	newToken, sendErr := e.httpWriter.Send(ctx, data, e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint, e.options.config.RetryMaxAttempts, authToken)
 
-	// If we received a new JWT token, update it in metadata and config.
-	// This runs even when Send returned an error, because one signal may have
-	// succeeded and returned a refreshed token while the other failed.
+	// Persist a returned JWT once, even if a signal or replay failed. Only
+	// replace the token this export started with; a concurrent API refresh wins.
+	// Follow the stored winner in memory as well.
 	if !collectorMode && newToken != "" && newToken != e.options.config.AuthToken {
 		log.Logger.Info("Updating JWT token from server response")
 
-		if err := e.updateTokenInMetadata(ctx, newToken); err != nil {
+		if storedToken, err := e.updateTokenInMetadata(ctx, authToken, newToken); err != nil {
 			log.Logger.Errorw("Failed to update JWT token in metadata", "error", err)
 			// Don't fail the export if token update fails
 		} else {
-			e.options.config.AuthToken = newToken
-			log.Logger.Infow("Successfully updated JWT token")
+			e.options.config.AuthToken = storedToken
+			log.Logger.Infow("Synchronized JWT token with metadata")
 		}
 	}
 
@@ -368,18 +368,25 @@ func (e *healthExporter) refreshConfigFromMetadata(ctx context.Context) {
 	}
 }
 
-// updateTokenInMetadata updates the JWT token in the metadata database
-func (e *healthExporter) updateTokenInMetadata(ctx context.Context, newToken string) error {
-	// Use the passed database connection instead of opening a new one
+// updateTokenInMetadata conditionally replaces the JWT this export started with.
+// The comparison is part of the SQLite write, so another workflow's token cannot
+// change between a separate check and save. Return the current stored winner.
+func (e *healthExporter) updateTokenInMetadata(ctx context.Context, expectedToken, newToken string) (string, error) {
 	if e.options.dbRW == nil {
-		return fmt.Errorf("no read-write database connection available for token update")
+		return "", fmt.Errorf("no read-write database connection available for token update")
 	}
 
-	if err := pkgmetadata.SetMetadata(ctx, e.options.dbRW, pkgmetadata.MetadataKeyToken, newToken); err != nil {
-		return fmt.Errorf("failed to update JWT token in metadata: %w", err)
+	if _, err := e.options.dbRW.ExecContext(ctx, `
+INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+WHERE gpud_metadata.value = ?`, pkgmetadata.MetadataKeyToken, newToken, expectedToken); err != nil {
+		return "", fmt.Errorf("failed to update JWT token in metadata: %w", err)
 	}
-
-	return nil
+	storedToken, err := pkgmetadata.ReadMetadata(ctx, e.options.dbRW, pkgmetadata.MetadataKeyToken)
+	if err != nil {
+		return "", fmt.Errorf("failed to read JWT token after metadata update: %w", err)
+	}
+	return storedToken, nil
 }
 
 // refreshJWTToken attempts to get a new JWT token using the stored SAK token
@@ -421,13 +428,8 @@ func (e *healthExporter) refreshJWTToken(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("failed to refresh JWT token: %w", err)
 	}
 
-	// Update JWT token in metadata using the read-write connection
-	if e.options.dbRW != nil {
-		if err := pkgmetadata.SetMetadata(ctx, e.options.dbRW, pkgmetadata.MetadataKeyToken, newJWT); err != nil {
-			log.Logger.Errorw("Failed to update refreshed JWT token in metadata", "error", err)
-			// Don't fail the refresh, just log the error
-		}
-	}
+	// Return the JWT for the replay and subsequent signals. exportToHTTP owns
+	// the single guarded metadata save after Send returns, including on error.
 
 	log.Logger.Infow("Successfully refreshed JWT token")
 	return newJWT, nil

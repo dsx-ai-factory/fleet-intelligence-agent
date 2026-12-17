@@ -130,7 +130,10 @@ refresh handling and performs 401 recovery for both the initial request and repl
 Direct telemetry export handles refresh headers and re-enrollment for both
 metrics and logs, including uploads that contain only logs. A JWT obtained while
 sending metrics is used immediately for logs in the same export. A token obtained
-by re-enrollment is retained even if the retried upload fails.
+by re-enrollment is retained even if the retried upload fails. Telemetry saves a
+returned JWT once after the send completes. Replacing an existing token uses an
+atomic conditional write against the JWT that started the export, preserving
+an intervening API refresh and synchronizing the in-memory token with shared state.
 
 When telemetry uses the OTel gateway, the gateway owns its backend JWT; agents do
 not send their JWTs to it. Metrics and logs share the gateway's authentication

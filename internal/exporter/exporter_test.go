@@ -1041,7 +1041,7 @@ func TestUpdateTokenInMetadata(t *testing.T) {
 
 		he := exporter.(*healthExporter)
 
-		err = he.updateTokenInMetadata(ctx, "new-token")
+		_, err = he.updateTokenInMetadata(ctx, "", "new-token")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no read-write database connection available")
 
@@ -1071,7 +1071,7 @@ func TestUpdateTokenInMetadata(t *testing.T) {
 		he := exporter.(*healthExporter)
 
 		// Update token - just verify it doesn't error
-		err = he.updateTokenInMetadata(ctx, "new-test-token")
+		_, err = he.updateTokenInMetadata(ctx, "", "new-test-token")
 		require.NoError(t, err)
 
 		// Cleanup
@@ -1175,10 +1175,10 @@ func TestRefreshJWTToken(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, expectedToken, token)
 
-		// Verify DB was updated
+		// Fetching a JWT must not persist it early; the export saves it once.
 		storedToken, err := pkgmetadata.ReadMetadata(ctx, tmpDB, pkgmetadata.MetadataKeyToken)
 		require.NoError(t, err)
-		assert.Equal(t, expectedToken, storedToken)
+		assert.Empty(t, storedToken)
 
 		// Cleanup
 		err = exporter.Stop()
@@ -1735,4 +1735,71 @@ func TestExportHTTPWithReturnedToken(t *testing.T) {
 	// Cleanup
 	err = exporter.Stop()
 	require.NoError(t, err)
+}
+
+func TestTelemetryRecoveryHasOneGuardedPersistencePoint(t *testing.T) {
+	for _, concurrentRefresh := range []bool{false, true} {
+		for _, replayFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("concurrent refresh=%t/replay fails=%t", concurrentRefresh, replayFails), func(t *testing.T) {
+				ctx := context.Background()
+				db := setupTestDB(t)
+				t.Cleanup(func() { require.NoError(t, db.Close()) })
+				for key, value := range map[string]string{
+					pkgmetadata.MetadataKeyToken: "initial-jwt",
+					"sak_token":                  "test-sak", "backend_base_url": "https://backend.example.com",
+				} {
+					require.NoError(t, pkgmetadata.SetMetadata(ctx, db, key, value))
+				}
+				original := newBackendClient
+				t.Cleanup(func() { newBackendClient = original })
+				newBackendClient = func(string) (backendclient.Client, error) {
+					return &fakeJWTRefreshClient{expectedSAK: "test-sak", token: "recovered-jwt"}, nil
+				}
+				cfg := &config.HealthExporterConfig{
+					Interval: metav1.Duration{Duration: time.Minute}, Timeout: metav1.Duration{Duration: 30 * time.Second},
+					MetricsEndpoint: "https://backend.example.com/metrics", LogsEndpoint: "https://backend.example.com/logs",
+					AuthToken: "initial-jwt",
+				}
+				exp, err := New(ctx, WithConfig(cfg), WithDatabaseConnections(db, db), WithMachineID("node-1"))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, exp.Stop()) })
+				he := exp.(*healthExporter)
+				var sendErr error
+				if replayFails {
+					sendErr = assert.AnError
+				}
+				httpWriter := &MockHTTPWriter{}
+				httpWriter.On("Send", mock.Anything, mock.Anything, cfg.MetricsEndpoint, cfg.LogsEndpoint, cfg.RetryMaxAttempts, "initial-jwt").
+					Run(func(args mock.Arguments) {
+						sendCtx := args.Get(0).(context.Context)
+						recovered, err := he.refreshJWTToken(sendCtx)
+						require.NoError(t, err)
+						require.Equal(t, "recovered-jwt", recovered)
+						stored, err := pkgmetadata.ReadMetadata(sendCtx, db, pkgmetadata.MetadataKeyToken)
+						require.NoError(t, err)
+						assert.Equal(t, "initial-jwt", stored, "re-enrollment must return the JWT without an early database write")
+						if concurrentRefresh {
+							// Inventory/nonce/attestation saves a token while telemetry is sending.
+							require.NoError(t, pkgmetadata.SetMetadata(sendCtx, db, pkgmetadata.MetadataKeyToken, "api-jwt"))
+						}
+					}).Return("recovered-jwt", sendErr)
+				he.httpWriter = httpWriter
+				err = he.exportToHTTP(ctx, &collector.HealthData{MachineID: "node-1", Timestamp: time.Now()})
+				if replayFails {
+					require.ErrorIs(t, err, sendErr)
+				} else {
+					require.NoError(t, err)
+				}
+				want := "recovered-jwt"
+				if concurrentRefresh {
+					want = "api-jwt"
+				}
+				stored, err := pkgmetadata.ReadMetadata(ctx, db, pkgmetadata.MetadataKeyToken)
+				require.NoError(t, err)
+				assert.Equal(t, want, stored, "late telemetry must preserve an intervening API refresh")
+				assert.Equal(t, want, cfg.AuthToken, "in-memory JWT should follow the stored winner")
+				httpWriter.AssertExpectations(t)
+			})
+		}
+	}
 }
