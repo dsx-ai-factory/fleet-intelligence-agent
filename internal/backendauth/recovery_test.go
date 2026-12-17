@@ -252,45 +252,6 @@ func TestAPIAndTelemetryShareResponseRefresh(t *testing.T) {
 	require.EqualValues(t, 1, enrolls.Load())
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-func TestTelemetryRecoveryRetainsJWTWhenReplayCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	enrolls := 0
-	m := testManager(&testClient{enroll: func(context.Context, string) (string, error) { enrolls++; return "recovered", nil }})
-	require.NoError(t, m.Seed(ctx, "old"))
-	attempts := 0
-	base := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		attempts++
-		if attempts == 1 {
-			return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
-		}
-		assert.Equal(t, "Bearer recovered", r.Header.Get("Authorization"))
-		cancel()
-		return nil, context.Canceled
-	})}
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://backend.example.com/v1/metrics", strings.NewReader("payload"))
-	require.NoError(t, err)
-	_, err = m.HTTPClient(base).Do(req)
-	require.ErrorIs(t, err, context.Canceled)
-	token, err := m.GetJWT(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, "recovered", token)
-	require.Equal(t, 1, enrolls)
-}
-func TestTelemetryRejectsDifferentOrigin(t *testing.T) {
-	m := testManager(nil)
-	require.NoError(t, m.Seed(context.Background(), "secret"))
-	client := m.HTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		t.Fatal("credentials sent to different origin")
-		return nil, nil
-	})})
-	_, err := client.Get("https://other.example.com/v1/metrics")
-	require.ErrorContains(t, err, "origin")
-}
-
 func TestCanceledEnrollmentSnapshotWaiter(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	m := New(func(context.Context) (agentstate.Enrollment, error) {
@@ -365,6 +326,104 @@ func TestLateAPIAndTelemetryResponsesPreserveAcceptedRefresh(t *testing.T) {
 			token, err := m.GetJWT(context.Background())
 			require.NoError(t, err)
 			require.Equal(t, "winner", token)
+		})
+	}
+}
+
+func TestRecoveryUsesConcurrentRefreshAfterExchangeFailure(t *testing.T) {
+	for _, outcome := range []string{"error", "empty", "canceled"} {
+		t.Run(outcome, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			m := testManager(&testClient{enroll: func(context.Context, string) (string, error) {
+				close(entered)
+				<-release
+				if outcome == "empty" {
+					return "", nil
+				}
+				return "", errors.New("exchange failed")
+			}})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			require.NoError(t, m.Seed(ctx, "A"))
+			s, err := m.getSession(ctx)
+			require.NoError(t, err)
+			var calls atomic.Int32
+			done := make(chan error, 1)
+			go func() {
+				done <- m.Request(ctx, func(_ context.Context, _ backendclient.Client, jwt string) error {
+					calls.Add(1)
+					if jwt == "A" {
+						return &backendclient.HTTPStatusError{StatusCode: 401}
+					}
+					assert.Equal(t, "B", jwt)
+					return nil
+				})
+			}()
+			<-entered
+			s.observe("A", "B")
+			if outcome == "canceled" {
+				cancel()
+			}
+			close(release)
+			err = <-done
+			if outcome == "canceled" {
+				require.ErrorIs(t, err, context.Canceled)
+				require.EqualValues(t, 1, calls.Load())
+			} else {
+				require.NoError(t, err)
+				require.EqualValues(t, 2, calls.Load())
+			}
+			token, err := m.GetJWT(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, "B", token)
+		})
+	}
+}
+
+func TestEnrollmentChangeDuringRecoveryPreventsReplay(t *testing.T) {
+	for _, telemetry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("telemetry=%v", telemetry), func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var mu sync.Mutex
+			enrollment := agentstate.Enrollment{BaseURL: "https://backend.example.com", SAK: "sak", Revision: "one"}
+			m := New(func(context.Context) (agentstate.Enrollment, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return enrollment, nil
+			}, func(string) (backendclient.Client, error) {
+				return &testClient{enroll: func(context.Context, string) (string, error) {
+					close(entered)
+					<-release
+					return "recovered-old-session", nil
+				}}, nil
+			})
+			require.NoError(t, m.Seed(context.Background(), "A"))
+			var calls atomic.Int32
+			done := make(chan error, 1)
+			go func() {
+				if telemetry {
+					client := m.HTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						calls.Add(1)
+						return &http.Response{StatusCode: 401, Header: make(http.Header), Body: http.NoBody}, nil
+					})})
+					_, err := client.Post("https://backend.example.com/v1/metrics", "application/json", strings.NewReader("{}"))
+					done <- err
+				} else {
+					done <- m.Request(context.Background(), func(context.Context, backendclient.Client, string) error {
+						calls.Add(1)
+						return &backendclient.HTTPStatusError{StatusCode: 401}
+					})
+				}
+			}()
+			<-entered
+			mu.Lock()
+			enrollment.Revision = "two"
+			mu.Unlock()
+			_, err := m.getSession(context.Background())
+			close(release)
+			require.NoError(t, err)
+			require.ErrorIs(t, <-done, errEnrollmentChanged)
+			require.EqualValues(t, 1, calls.Load())
 		})
 	}
 }
