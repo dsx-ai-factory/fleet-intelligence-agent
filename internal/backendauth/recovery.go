@@ -55,8 +55,8 @@ func withJWTRefresh(ctx context.Context, state agentstate.State) context.Context
 // It returns the token used for the final request, including on retry failure.
 func Retry(ctx context.Context, state agentstate.State, client backendclient.Client, jwt string, request func(context.Context, string) error) (string, error) {
 	ctx = withJWTRefresh(ctx, state)
-	// A nonce response or another workflow may have refreshed the shared token
-	// since the caller read it. Use that token without an avoidable 401.
+	// Another request may have refreshed the shared JWT since the caller read it.
+	// Use the latest stored token to avoid sending stale credentials.
 	if current, ok, err := state.GetJWT(ctx); err != nil {
 		return jwt, err
 	} else if ok && current != "" {

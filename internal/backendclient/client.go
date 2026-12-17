@@ -48,13 +48,18 @@ type Client interface {
 
 type jwtRefreshKey struct{}
 
-// WithJWTRefresh observes header and nonce-body JWT refreshes. The
-// handler receives the request's JWT so callers can reject late stale updates.
-// Enrollment responses are excluded: their bearer credential is a service key.
+// WithJWTRefresh registers a callback in a derived context; registration does
+// not refresh a token. The backend client invokes it after receiving a JWT in a
+// successful response header or nonce JSON body. The callback also receives the
+// request's JWT so it can reject stale updates. Enrollment responses are excluded
+// because their bearer credential is a service key.
 func WithJWTRefresh(ctx context.Context, handler func(context.Context, string, string) error) context.Context {
 	return context.WithValue(ctx, jwtRefreshKey{}, handler)
 }
 
+// notifyJWTRefresh passes an already-received JWT to the callback in ctx.
+// Shared authentication uses that callback to save it only if the stored JWT
+// still matches requestJWT. This function does not request a new JWT.
 func notifyJWTRefresh(ctx context.Context, requestJWT, refreshedJWT string) error {
 	if refreshedJWT == "" || refreshedJWT == requestJWT {
 		return nil

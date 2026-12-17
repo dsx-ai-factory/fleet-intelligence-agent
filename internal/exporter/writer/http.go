@@ -173,8 +173,9 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 	}
 
 	currentAuthToken := authToken
-	// Preserve a token obtained by re-enrollment even if the replay fails or
-	// succeeds without another refresh header. Logs must use it immediately.
+	// Remember the latest JWT obtained from a response header or re-enrollment.
+	// Return it even if the replay has no refresh header or fails, so the caller
+	// can save it and use it for subsequent uploads, including logs.
 	var refreshedToken string
 	var lastErr error
 	jwtRefreshAttempted := false
@@ -189,6 +190,8 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 					"attempt", attempt,
 					"total_attempts", maxRetries)
 			}
+			// token is only this response's refresh header. An empty header must
+			// not discard a JWT obtained by re-enrollment before this replay.
 			if token != "" {
 				refreshedToken = token
 			}
