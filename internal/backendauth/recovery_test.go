@@ -17,6 +17,7 @@ package backendauth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -34,18 +35,23 @@ import (
 
 type testState struct {
 	agentstate.State
-	mu  sync.Mutex
-	jwt string
+	mu     sync.Mutex
+	jwt    string
+	getErr error
+	setErr error
 }
 
 func (s *testState) GetJWT(context.Context) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.jwt, true, nil
+	return s.jwt, true, s.getErr
 }
 func (s *testState) SetJWT(_ context.Context, v string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.setErr != nil {
+		return s.setErr
+	}
 	s.jwt = v
 	return nil
 }
@@ -182,6 +188,39 @@ func TestWorkflowIgnoresRefreshHeaderOnFailure(t *testing.T) {
 			require.Error(t, client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, "initial"))
 			jwt, _, _ := state.GetJWT(ctx)
 			require.Equal(t, "initial", jwt)
+		})
+	}
+}
+
+func TestJWTRefreshPropagatesStateErrors(t *testing.T) {
+	for _, failRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("read failure=%t", failRead), func(t *testing.T) {
+			sentinel := errors.New("state unavailable")
+			state := &testState{jwt: "initial"}
+			if failRead {
+				state.getErr = sentinel
+			} else {
+				state.setErr = sentinel
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("jwt_assertion", "fresh")
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			baseURL, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			client := backendclient.NewWithHTTPClient(baseURL, server.Client())
+			ctx := WithJWTRefresh(context.Background(), state)
+			err = client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, "initial")
+			require.ErrorIs(t, err, sentinel)
+			require.Equal(t, "initial", state.jwt)
+			if failRead {
+				_, err = Retry(ctx, state, client, "initial", func(string) error {
+					t.Error("request must not run when credential lookup fails")
+					return nil
+				})
+				require.ErrorIs(t, err, sentinel)
+			}
 		})
 	}
 }

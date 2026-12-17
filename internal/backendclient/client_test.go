@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -419,4 +420,51 @@ func TestClient_UpsertNodeResponse(t *testing.T) {
 			require.Equal(t, &tc.want, response)
 		})
 	}
+}
+
+func TestClientJWTRefreshHandler(t *testing.T) {
+	for _, failPersistence := range []bool{false, true} {
+		t.Run(fmt.Sprintf("persistence failure=%t", failPersistence), func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("jwt_assertion", "fresh-jwt")
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			sentinel := errors.New("cannot persist credentials")
+			calls := 0
+			ctx := WithJWTRefresh(context.Background(), func(_ context.Context, used, fresh string) error {
+				calls++
+				require.Equal(t, "used-jwt", used)
+				require.Equal(t, "fresh-jwt", fresh)
+				if failPersistence {
+					return sentinel
+				}
+				return nil
+			})
+			c := NewWithHTTPClient(mustParseURL(t, server.URL), server.Client())
+			err := c.SubmitAttestation(ctx, "node", &AttestationRequest{}, "used-jwt")
+			if failPersistence {
+				require.ErrorIs(t, err, sentinel)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestEnrollmentDoesNotInvokeJWTRefreshHandler(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("jwt_assertion", "header-jwt")
+		_, _ = w.Write([]byte(`{"jwtAssertion":"enrolled-jwt"}`))
+	}))
+	defer server.Close()
+	ctx := WithJWTRefresh(context.Background(), func(context.Context, string, string) error {
+		t.Error("enrollment service key must not enter the JWT refresh handler")
+		return errors.New("unexpected handler call")
+	})
+	c := NewWithHTTPClient(mustParseURL(t, server.URL), server.Client())
+	token, err := c.Enroll(ctx, "sak")
+	require.NoError(t, err)
+	require.Equal(t, "enrolled-jwt", token)
 }

@@ -104,7 +104,17 @@ func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string
 	if err != nil {
 		return "", time.Time{}, "", err
 	}
-	if responseJWT == "" && usedJWT != jwt {
+	// Header refreshes are already persisted by the callback. Return that
+	// accepted token rather than the JWT used for the request, otherwise the
+	// manager can overwrite it with the older enrollment/shared JWT. A token
+	// updated by another workflow also takes precedence over this response.
+	currentJWT, ok, err := p.factory.state.GetJWT(ctx)
+	if err != nil {
+		return "", time.Time{}, "", err
+	}
+	if ok && currentJWT != "" && currentJWT != usedJWT {
+		responseJWT = currentJWT
+	} else if responseJWT == "" && usedJWT != jwt {
 		responseJWT = usedJWT
 	}
 	return nonce, ts, responseJWT, nil

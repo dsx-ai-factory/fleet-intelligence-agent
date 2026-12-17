@@ -17,11 +17,16 @@ package attestation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
@@ -297,4 +302,102 @@ func TestStateProvidersPropagateBackendClientConstructionErrors(t *testing.T) {
 
 	err = NewStateBackendSubmitter(state).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "jwt-token")
 	require.ErrorContains(t, err, "construct failed")
+}
+
+// Model a shared JWT update after the manager reads it but before nonce lookup.
+type jwtProviderAfterRead struct {
+	JWTProvider
+	afterRead func()
+}
+
+func (p *jwtProviderAfterRead) GetJWT(ctx context.Context) (string, error) {
+	jwt, err := p.JWTProvider.GetJWT(ctx)
+	p.afterRead()
+	return jwt, err
+}
+
+func TestManagerPreservesNonceRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		recover, shared    bool
+		header, body, want string
+	}{
+		{name: "header", header: "header-jwt", want: "header-jwt"},
+		{name: "re-enrollment and header", recover: true, header: "header-jwt", want: "header-jwt"},
+		{name: "shared JWT and header", shared: true, header: "header-jwt", want: "header-jwt"},
+		{name: "header takes precedence over body", recover: true, header: "header-jwt", body: "older-body-jwt", want: "header-jwt"},
+		{name: "legacy body", body: "body-jwt", want: "body-jwt"},
+		{name: "re-enrollment without header", recover: true, want: "recovered-jwt"},
+		{name: "shared JWT without header", shared: true, want: "shared-jwt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var enrolls, nonces, submissions atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/agent/enroll":
+					enrolls.Add(1)
+					assert.Equal(t, "Bearer sak", r.Header.Get("Authorization"))
+					_, _ = w.Write([]byte(`{"jwtAssertion":"recovered-jwt"}`))
+				case "/v1/agent/nodes/node-1/nonce":
+					nonces.Add(1)
+					if tc.recover && r.Header.Get("Authorization") == "Bearer caller-jwt" {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					expected := "caller-jwt"
+					if tc.recover {
+						expected = "recovered-jwt"
+					}
+					if tc.shared {
+						expected = "shared-jwt"
+					}
+					assert.Equal(t, "Bearer "+expected, r.Header.Get("Authorization"))
+					if tc.header != "" {
+						w.Header().Set("jwt_assertion", tc.header)
+					}
+					_ = json.NewEncoder(w).Encode(backendclient.NonceResponse{
+						Nonce: "nonce", NonceRefreshTimestamp: time.Unix(10, 0).UTC(), JWTAssertion: tc.body,
+					})
+				case "/v1/agent/nodes/node-1/attestation":
+					submissions.Add(1)
+					assert.Equal(t, "Bearer "+tc.want, r.Header.Get("Authorization"), "manager rolled back nonce refresh")
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			baseURL, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			original := newBackendClient
+			t.Cleanup(func() { newBackendClient = original })
+			newBackendClient = func(string) (backendclient.Client, error) {
+				return backendclient.NewWithHTTPClient(baseURL, server.Client()), nil
+			}
+			state := &stubState{baseURL: server.URL, baseOK: true, jwt: "caller-jwt", jwtOK: true, sak: "sak"}
+			provider := &jwtProviderAfterRead{JWTProvider: NewStateJWTProvider(state), afterRead: func() {
+				if tc.shared {
+					require.NoError(t, state.SetJWT(context.Background(), "shared-jwt"))
+				}
+			}}
+			manager := NewManager(
+				func(context.Context) (string, error) { return "node-1", nil },
+				provider, NewStateNonceProvider(state),
+				&testEvidenceCollector{resp: &SDKResponse{ResultCode: 200}},
+				NewStateBackendSubmitter(state), AttestationConfig{},
+			)
+			result, err := manager.CollectOnce(context.Background())
+			require.NoError(t, err)
+			require.True(t, result.Success)
+			require.Equal(t, tc.want, state.jwt)
+			require.EqualValues(t, 1, submissions.Load())
+			if tc.recover {
+				require.EqualValues(t, 1, enrolls.Load())
+				require.EqualValues(t, 2, nonces.Load())
+			} else {
+				require.Zero(t, enrolls.Load())
+				require.EqualValues(t, 1, nonces.Load())
+			}
+		})
+	}
 }
