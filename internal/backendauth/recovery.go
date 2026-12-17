@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package backendauth recovers agent credentials for direct backend requests.
+// Package backendauth owns the enrolled agent's in-memory authentication session.
 package backendauth
 
 import (
@@ -21,89 +21,190 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/endpoint"
 )
 
-// Serialize recovery within the agent process, even when workflows have distinct state handles.
-var recoveryLock = make(chan struct{}, 1)
+var ErrNotEnrolled = errors.New("agent not enrolled")
+var errEnrollmentChanged = errors.New("agent enrollment changed during request")
 
-// withJWTRefresh persists header and nonce-body refreshes independently
-// of telemetry. Serialize with recovery and ignore responses using an older JWT.
-func withJWTRefresh(ctx context.Context, state agentstate.State) context.Context {
-	return backendclient.WithJWTRefresh(ctx, func(ctx context.Context, requestJWT, refreshedJWT string) error {
-		select {
-		case recoveryLock <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		defer func() { <-recoveryLock }()
-		storedJWT, ok, err := state.GetJWT(ctx)
-		if err != nil {
-			return err
-		}
-		if !ok || storedJWT != requestJWT {
-			return nil
-		}
-		return state.SetJWT(ctx, refreshedJWT)
-	})
+type ClientFactory func(string) (backendclient.Client, error)
+type EnrollmentSource func(context.Context) (agentstate.Enrollment, error)
+
+// Manager is shared by all backend workflows in one agent process. Only the
+// enrollment configuration is persisted; issued JWTs live in session memory.
+type Manager struct {
+	source      EnrollmentSource
+	factory     ClientFactory
+	sessionLock chan struct{}
+	active      *session
 }
 
-// Retry installs JWT refresh handling for every request and retries a backend
-// 401 once with a recovered JWT. The callback must use the supplied context.
-// It returns the token used for the final request, including on retry failure.
-func Retry(ctx context.Context, state agentstate.State, client backendclient.Client, jwt string, request func(context.Context, string) error) (string, error) {
-	ctx = withJWTRefresh(ctx, state)
-	// Another request may have refreshed the shared JWT since the caller read it.
-	// Use the latest stored token to avoid sending stale credentials.
-	if current, ok, err := state.GetJWT(ctx); err != nil {
-		return jwt, err
-	} else if ok && current != "" {
-		jwt = current
-	}
-	err := request(ctx, jwt)
-	var status *backendclient.HTTPStatusError
-	if !errors.As(err, &status) || status.StatusCode != http.StatusUnauthorized {
-		return jwt, err
-	}
-	token, err := recoverJWT(ctx, state, client, jwt)
-	if err != nil {
-		return jwt, err
-	}
-	return token, request(ctx, token)
+type session struct {
+	enrollment agentstate.Enrollment
+	mu         sync.Mutex
+	jwt        string
+	refresh    chan struct{}
 }
 
-func recoverJWT(ctx context.Context, state agentstate.State, client backendclient.Client, rejected string) (string, error) {
+func New(source EnrollmentSource, factories ...ClientFactory) *Manager {
+	factory := ClientFactory(backendclient.New)
+	if len(factories) > 0 && factories[0] != nil {
+		factory = factories[0]
+	}
+	return &Manager{source: source, factory: factory, sessionLock: make(chan struct{}, 1)}
+}
+
+func (m *Manager) getSession(ctx context.Context) (*session, error) {
+	if m == nil || m.source == nil {
+		return nil, ErrNotEnrolled
+	}
+	// Serialize source snapshots so a delayed older read cannot restore a
+	// previous enrollment. Waiting on database I/O must remain cancellable.
 	select {
-	case recoveryLock <- struct{}{}:
+	case m.sessionLock <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-m.sessionLock }()
+	enrollment, err := m.source(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(enrollment.BaseURL) == "" || strings.TrimSpace(enrollment.SAK) == "" {
+		m.active = nil
+		return nil, ErrNotEnrolled
+	}
+	baseURL, err := endpoint.DeriveBackendBaseURL(enrollment.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid enrollment endpoint: %w", err)
+	}
+	enrollment.BaseURL = strings.TrimRight(baseURL, "/")
+	if m.active == nil || m.active.enrollment != enrollment {
+		m.active = &session{enrollment: enrollment, refresh: make(chan struct{}, 1)}
+	}
+	return m.active, nil
+}
+
+func (s *session) currentJWT() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.jwt
+}
+
+func (s *session) observe(requestJWT, refreshedJWT string) {
+	if refreshedJWT == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.jwt == requestJWT {
+		s.jwt = refreshedJWT
+	}
+}
+
+// token coalesces initial acquisition and recovery. Waiting requests reuse a
+// token another request already obtained instead of enrolling independently.
+func (m *Manager) token(ctx context.Context, s *session, rejected string) (string, error) {
+	if token := s.currentJWT(); token != "" && token != rejected {
+		return token, nil
+	}
+	select {
+	case s.refresh <- struct{}{}:
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	defer func() { <-recoveryLock }()
-	token, ok, err := state.GetJWT(ctx)
-	if err != nil {
-		return "", fmt.Errorf("read agent JWT for backend retry: %w", err)
-	}
-	if ok && token != "" && token != rejected {
+	defer func() { <-s.refresh }()
+	if token := s.currentJWT(); token != "" && token != rejected {
 		return token, nil
 	}
-	sak, ok, err := state.GetSAK(ctx)
+	client, err := m.factory(s.enrollment.BaseURL)
 	if err != nil {
-		return "", fmt.Errorf("read enrollment credential for backend recovery: %w", err)
+		return "", fmt.Errorf("create backend client: %w", err)
 	}
-	if !ok || sak == "" {
-		return "", fmt.Errorf("backend authentication failed: no enrollment credential available")
-	}
-	token, err = client.Enroll(ctx, sak)
+	jwt, err := client.Enroll(ctx, s.enrollment.SAK)
 	if err != nil {
-		return "", fmt.Errorf("refresh agent JWT for backend: %w", err)
+		return "", fmt.Errorf("acquire agent JWT: %w", err)
 	}
-	if token == "" {
-		return "", fmt.Errorf("refresh agent JWT for backend: empty token")
+	if jwt == "" {
+		return "", errors.New("enrollment returned an empty JWT")
 	}
-	if err := state.SetJWT(ctx, token); err != nil {
-		return "", fmt.Errorf("persist refreshed agent JWT for backend: %w", err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A successful response may have refreshed the token during enrollment.
+	if s.jwt == "" || s.jwt == rejected {
+		s.jwt = jwt
 	}
-	return token, nil
+	return s.jwt, nil
+}
+
+// GetJWT obtains a JWT on demand, including after restart. Persisted JWTs are
+// never loaded. A changed SAK, endpoint, or enrollment revision starts a session.
+func (m *Manager) GetJWT(ctx context.Context) (string, error) {
+	s, err := m.getSession(ctx)
+	if err != nil {
+		return "", err
+	}
+	return m.token(ctx, s, "")
+}
+
+// Seed retains the JWT just obtained by the enrollment CLI for its initial sync.
+func (m *Manager) Seed(ctx context.Context, jwt string) error {
+	if jwt == "" {
+		return errors.New("cannot seed an empty JWT")
+	}
+	s, err := m.getSession(ctx)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.jwt = jwt
+	s.mu.Unlock()
+	return nil
+}
+
+// Request uses the same session for inventory, nonce, and attestation. Both
+// response carriers update memory, and a 401 is recovered and replayed once.
+func (m *Manager) Request(ctx context.Context, request func(context.Context, backendclient.Client, string) error) error {
+	s, err := m.getSession(ctx)
+	if err != nil {
+		return err
+	}
+	jwt, err := m.token(ctx, s, "")
+	if err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		client, err := m.factory(s.enrollment.BaseURL)
+		if err != nil {
+			return fmt.Errorf("create backend client: %w", err)
+		}
+		requestSession := s
+		requestCtx := backendclient.WithJWTRefresh(ctx, func(_ context.Context, used, fresh string) error {
+			requestSession.observe(used, fresh)
+			return nil
+		})
+		err = request(requestCtx, client, jwt)
+		var status *backendclient.HTTPStatusError
+		if attempt == 1 || !errors.As(err, &status) || status.StatusCode != http.StatusUnauthorized {
+			return err
+		}
+		current, sessionErr := m.getSession(ctx)
+		if sessionErr != nil {
+			return sessionErr
+		}
+		rejected := jwt
+		if current != s {
+			rejected = ""
+			s = current
+		}
+		jwt, err = m.token(ctx, s, rejected)
+		if err != nil {
+			return err
+		}
+	}
 }

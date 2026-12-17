@@ -19,10 +19,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +42,7 @@ import (
 	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/collector"
@@ -696,10 +697,10 @@ func TestExportToHTTP(t *testing.T) {
 		// Verify token was updated in config
 		assert.Equal(t, newToken, he.options.config.AuthToken, "token should be refreshed in config")
 
-		// Verify token was persisted to DB
+		// Verify the response JWT was not persisted to DB
 		storedToken, err := pkgmetadata.ReadMetadata(ctx, tmpDB, pkgmetadata.MetadataKeyToken)
 		require.NoError(t, err)
-		assert.Equal(t, newToken, storedToken, "token should be persisted to database")
+		assert.Empty(t, storedToken, "JWT must never be persisted")
 
 		// Cleanup
 		err = exporter.Stop()
@@ -911,7 +912,7 @@ func TestRefreshConfigFromMetadata(t *testing.T) {
 		// Verify config was updated
 		assert.Equal(t, "https://backend.example.com/api/v1/health/metrics", he.options.config.MetricsEndpoint)
 		assert.Equal(t, "https://backend.example.com/api/v1/health/logs", he.options.config.LogsEndpoint)
-		assert.Equal(t, "new-test-token", he.options.config.AuthToken)
+		assert.Equal(t, "old-token", he.options.config.AuthToken, "persisted JWT must be ignored")
 
 		// Cleanup
 		err = exporter.Stop()
@@ -1026,325 +1027,6 @@ func TestRefreshConfigFromMetadata(t *testing.T) {
 	})
 }
 
-// TestUpdateTokenInMetadata tests the updateTokenInMetadata function
-func TestUpdateTokenInMetadata(t *testing.T) {
-	t.Run("fails when no database connection", func(t *testing.T) {
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		ctx := context.Background()
-		exporter, err := New(ctx, WithConfig(cfg), WithMachineID("test-machine-id"))
-		require.NoError(t, err)
-		require.NotNil(t, exporter)
-
-		he := exporter.(*healthExporter)
-
-		_, err = he.updateTokenInMetadata(ctx, "", "new-token")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no read-write database connection available")
-
-		// Cleanup
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-
-	t.Run("updates token in database", func(t *testing.T) {
-		tmpDB := setupTestDB(t)
-		defer tmpDB.Close()
-
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		ctx := context.Background()
-		exporter, err := New(ctx,
-			WithConfig(cfg),
-			WithDatabaseConnections(tmpDB, tmpDB),
-			WithMachineID("test-machine-id"),
-		)
-		require.NoError(t, err)
-		require.NotNil(t, exporter)
-
-		he := exporter.(*healthExporter)
-
-		// Update token - just verify it doesn't error
-		_, err = he.updateTokenInMetadata(ctx, "", "new-test-token")
-		require.NoError(t, err)
-
-		// Cleanup
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-}
-
-// TestRefreshJWTToken tests the refreshJWTToken function
-func TestRefreshJWTToken(t *testing.T) {
-	t.Run("fails when no database connection", func(t *testing.T) {
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		ctx := context.Background()
-		exporter, err := New(ctx, WithConfig(cfg), WithMachineID("test-machine-id"))
-		require.NoError(t, err)
-		require.NotNil(t, exporter)
-
-		he := exporter.(*healthExporter)
-
-		token, err := he.refreshJWTToken(ctx)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no database connection available")
-		assert.Empty(t, token)
-
-		// Cleanup
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-
-	t.Run("fails when required metadata missing", func(t *testing.T) {
-		tmpDB := setupTestDB(t)
-		defer tmpDB.Close()
-
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		ctx := context.Background()
-		exporter, err := New(ctx,
-			WithConfig(cfg),
-			WithDatabaseConnections(tmpDB, tmpDB),
-			WithMachineID("test-machine-id"),
-		)
-		require.NoError(t, err)
-		require.NotNil(t, exporter)
-
-		he := exporter.(*healthExporter)
-
-		token, err := he.refreshJWTToken(ctx)
-		require.Error(t, err)
-		assert.Empty(t, token)
-
-		// Cleanup
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-
-	t.Run("refreshes token successfully", func(t *testing.T) {
-		expectedToken := "new-jwt-token"
-		originalFactory := newBackendClient
-		t.Cleanup(func() { newBackendClient = originalFactory })
-		newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
-			assert.Equal(t, "https://backend.example.com", rawBaseURL)
-			return &fakeJWTRefreshClient{
-				expectedSAK: "test-sak-token",
-				token:       expectedToken,
-			}, nil
-		}
-
-		tmpDB := setupTestDB(t)
-		defer tmpDB.Close()
-
-		ctx := context.Background()
-		// Setup metadata
-		err := pkgmetadata.SetMetadata(ctx, tmpDB, "sak_token", "test-sak-token")
-		require.NoError(t, err)
-		err = pkgmetadata.SetMetadata(ctx, tmpDB, "backend_base_url", "https://backend.example.com")
-		require.NoError(t, err)
-
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		exporter, err := New(ctx,
-			WithConfig(cfg),
-			WithDatabaseConnections(tmpDB, tmpDB),
-			WithMachineID("test-machine-id"),
-		)
-		require.NoError(t, err)
-		require.NotNil(t, exporter)
-
-		he := exporter.(*healthExporter)
-
-		token, err := he.refreshJWTToken(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, expectedToken, token)
-
-		// Fetching a JWT must not persist it early; the export saves it once.
-		storedToken, err := pkgmetadata.ReadMetadata(ctx, tmpDB, pkgmetadata.MetadataKeyToken)
-		require.NoError(t, err)
-		assert.Empty(t, storedToken)
-
-		// Cleanup
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-
-	t.Run("refreshes token successfully using legacy enroll endpoint", func(t *testing.T) {
-		expectedToken := "new-jwt-token"
-		originalFactory := newBackendClient
-		t.Cleanup(func() { newBackendClient = originalFactory })
-		newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
-			assert.Equal(t, "https://backend.example.com", rawBaseURL)
-			return &fakeJWTRefreshClient{
-				expectedSAK: "test-sak-token",
-				token:       expectedToken,
-			}, nil
-		}
-
-		tmpDB := setupTestDB(t)
-		defer tmpDB.Close()
-
-		ctx := context.Background()
-		err := pkgmetadata.SetMetadata(ctx, tmpDB, "sak_token", "test-sak-token")
-		require.NoError(t, err)
-		err = pkgmetadata.SetMetadata(ctx, tmpDB, "enroll_endpoint", "https://backend.example.com/api/v1/health/enroll")
-		require.NoError(t, err)
-
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		exporter, err := New(ctx,
-			WithConfig(cfg),
-			WithDatabaseConnections(tmpDB, tmpDB),
-			WithMachineID("test-machine-id"),
-		)
-		require.NoError(t, err)
-		require.NotNil(t, exporter)
-
-		he := exporter.(*healthExporter)
-
-		token, err := he.refreshJWTToken(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, expectedToken, token)
-
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-
-	t.Run("refreshes token using legacy endpoint when backend base URL is invalid", func(t *testing.T) {
-		expectedToken := "new-jwt-token"
-		originalFactory := newBackendClient
-		t.Cleanup(func() { newBackendClient = originalFactory })
-		newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
-			assert.Equal(t, "https://backend.example.com", rawBaseURL)
-			return &fakeJWTRefreshClient{
-				expectedSAK: "test-sak-token",
-				token:       expectedToken,
-			}, nil
-		}
-
-		tmpDB := setupTestDB(t)
-		defer tmpDB.Close()
-
-		ctx := context.Background()
-		err := pkgmetadata.SetMetadata(ctx, tmpDB, "sak_token", "test-sak-token")
-		require.NoError(t, err)
-		err = pkgmetadata.SetMetadata(ctx, tmpDB, "backend_base_url", "http://bad-backend.example.com")
-		require.NoError(t, err)
-		err = pkgmetadata.SetMetadata(ctx, tmpDB, "enroll_endpoint", "https://backend.example.com/api/v1/health/enroll")
-		require.NoError(t, err)
-
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		exporter, err := New(ctx,
-			WithConfig(cfg),
-			WithDatabaseConnections(tmpDB, tmpDB),
-			WithMachineID("test-machine-id"),
-		)
-		require.NoError(t, err)
-
-		he := exporter.(*healthExporter)
-
-		token, err := he.refreshJWTToken(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, expectedToken, token)
-
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-
-	t.Run("refreshes token using later legacy endpoint when earlier one is malformed", func(t *testing.T) {
-		expectedToken := "new-jwt-token"
-		originalFactory := newBackendClient
-		t.Cleanup(func() { newBackendClient = originalFactory })
-		newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
-			assert.Equal(t, "https://backend.example.com", rawBaseURL)
-			return &fakeJWTRefreshClient{
-				expectedSAK: "test-sak-token",
-				token:       expectedToken,
-			}, nil
-		}
-
-		tmpDB := setupTestDB(t)
-		defer tmpDB.Close()
-
-		ctx := context.Background()
-		err := pkgmetadata.SetMetadata(ctx, tmpDB, "sak_token", "test-sak-token")
-		require.NoError(t, err)
-		err = pkgmetadata.SetMetadata(ctx, tmpDB, "enroll_endpoint", "https://backend.example.com?bad=query")
-		require.NoError(t, err)
-		err = pkgmetadata.SetMetadata(ctx, tmpDB, "metrics_endpoint", "https://backend.example.com/api/v1/health/metrics")
-		require.NoError(t, err)
-
-		cfg := &config.HealthExporterConfig{
-			Interval: metav1.Duration{Duration: 1 * time.Minute},
-			Timeout:  metav1.Duration{Duration: 30 * time.Second},
-		}
-
-		exporter, err := New(ctx,
-			WithConfig(cfg),
-			WithDatabaseConnections(tmpDB, tmpDB),
-			WithMachineID("test-machine-id"),
-		)
-		require.NoError(t, err)
-
-		he := exporter.(*healthExporter)
-
-		token, err := he.refreshJWTToken(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, expectedToken, token)
-
-		err = exporter.Stop()
-		require.NoError(t, err)
-	})
-}
-
-type fakeJWTRefreshClient struct {
-	expectedSAK string
-	token       string
-}
-
-func (f *fakeJWTRefreshClient) Enroll(_ context.Context, sakToken string) (string, error) {
-	if f.expectedSAK != "" && sakToken != f.expectedSAK {
-		return "", fmt.Errorf("unexpected sak token %q", sakToken)
-	}
-	return f.token, nil
-}
-
-func (f *fakeJWTRefreshClient) UpsertNode(context.Context, string, *backendclient.NodeUpsertRequest, string) (*backendclient.NodeUpsertResponse, error) {
-	return nil, nil
-}
-
-func (f *fakeJWTRefreshClient) GetNonce(context.Context, string, string) (*backendclient.NonceResponse, error) {
-	return nil, nil
-}
-
-func (f *fakeJWTRefreshClient) SubmitAttestation(context.Context, string, *backendclient.AttestationRequest, string) error {
-	return nil
-}
-
-// TestIntegration provides integration tests
 func TestIntegration(t *testing.T) {
 	t.Run("full lifecycle with file export", func(t *testing.T) {
 		tmpDir := t.TempDir()
@@ -1563,10 +1245,8 @@ func TestExportUsesSeparateContextsForCollectionAndHTTP(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestExportToHTTPPersistsTokenOnPartialFailure verifies that a refreshed token
-// returned alongside a send error (one signal succeeded, the other failed) is
-// still persisted, and the error is still returned.
-func TestExportToHTTPPersistsTokenOnPartialFailure(t *testing.T) {
+// Standalone response tokens remain in memory even when another signal fails.
+func TestExportToHTTPKeepsStandaloneTokenInMemoryOnPartialFailure(t *testing.T) {
 	cfg := &config.HealthExporterConfig{
 		Interval:        metav1.Duration{Duration: 1 * time.Minute},
 		Timeout:         metav1.Duration{Duration: 30 * time.Second},
@@ -1600,7 +1280,7 @@ func TestExportToHTTPPersistsTokenOnPartialFailure(t *testing.T) {
 	assert.Equal(t, "refreshed-token", he.options.config.AuthToken, "token should be refreshed in config")
 	storedToken, err := pkgmetadata.ReadMetadata(ctx, tmpDB, pkgmetadata.MetadataKeyToken)
 	require.NoError(t, err)
-	assert.Equal(t, "refreshed-token", storedToken, "token should be persisted to database")
+	assert.Empty(t, storedToken, "JWT must never be persisted")
 
 	mockHTTPWriter.AssertExpectations(t)
 	require.NoError(t, exporter.Stop())
@@ -1737,69 +1417,66 @@ func TestExportHTTPWithReturnedToken(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestTelemetryRecoveryHasOneGuardedPersistencePoint(t *testing.T) {
-	for _, concurrentRefresh := range []bool{false, true} {
-		for _, replayFails := range []bool{false, true} {
-			t.Run(fmt.Sprintf("concurrent refresh=%t/replay fails=%t", concurrentRefresh, replayFails), func(t *testing.T) {
-				ctx := context.Background()
-				db := setupTestDB(t)
-				t.Cleanup(func() { require.NoError(t, db.Close()) })
-				for key, value := range map[string]string{
-					pkgmetadata.MetadataKeyToken: "initial-jwt",
-					"sak_token":                  "test-sak", "backend_base_url": "https://backend.example.com",
-				} {
-					require.NoError(t, pkgmetadata.SetMetadata(ctx, db, key, value))
+func TestManagedTelemetryRefreshesSharedMemoryWithoutPersistence(t *testing.T) {
+	for _, logsOnly := range []bool{false, true} {
+		t.Run(map[bool]string{false: "metrics and logs", true: "logs only"}[logsOnly], func(t *testing.T) {
+			var enrolls, uploads atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/agent/enroll" {
+					enrolls.Add(1)
+					assert.Equal(t, "Bearer sak", r.Header.Get("Authorization"))
+					_, _ = io.WriteString(w, `{"jwtAssertion":"B"}`)
+					return
 				}
-				original := newBackendClient
-				t.Cleanup(func() { newBackendClient = original })
-				newBackendClient = func(string) (backendclient.Client, error) {
-					return &fakeJWTRefreshClient{expectedSAK: "test-sak", token: "recovered-jwt"}, nil
+				uploads.Add(1)
+				switch r.Header.Get("Authorization") {
+				case "Bearer A":
+					w.Header().Set("jwt_assertion", "untrusted-error-token")
+					w.WriteHeader(http.StatusUnauthorized)
+				case "Bearer B":
+					w.Header().Set("jwt_assertion", "C")
+					w.WriteHeader(http.StatusNoContent)
+				case "Bearer C":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected auth header")
+					w.WriteHeader(403)
 				}
-				cfg := &config.HealthExporterConfig{
-					Interval: metav1.Duration{Duration: time.Minute}, Timeout: metav1.Duration{Duration: 30 * time.Second},
-					MetricsEndpoint: "https://backend.example.com/metrics", LogsEndpoint: "https://backend.example.com/logs",
-					AuthToken: "initial-jwt",
-				}
-				exp, err := New(ctx, WithConfig(cfg), WithDatabaseConnections(db, db), WithMachineID("node-1"))
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, exp.Stop()) })
-				he := exp.(*healthExporter)
-				var sendErr error
-				if replayFails {
-					sendErr = assert.AnError
-				}
-				httpWriter := &MockHTTPWriter{}
-				httpWriter.On("Send", mock.Anything, mock.Anything, cfg.MetricsEndpoint, cfg.LogsEndpoint, cfg.RetryMaxAttempts, "initial-jwt").
-					Run(func(args mock.Arguments) {
-						sendCtx := args.Get(0).(context.Context)
-						recovered, err := he.refreshJWTToken(sendCtx)
-						require.NoError(t, err)
-						require.Equal(t, "recovered-jwt", recovered)
-						stored, err := pkgmetadata.ReadMetadata(sendCtx, db, pkgmetadata.MetadataKeyToken)
-						require.NoError(t, err)
-						assert.Equal(t, "initial-jwt", stored, "re-enrollment must return the JWT without an early database write")
-						if concurrentRefresh {
-							// Inventory/nonce/attestation saves a token while telemetry is sending.
-							require.NoError(t, pkgmetadata.SetMetadata(sendCtx, db, pkgmetadata.MetadataKeyToken, "api-jwt"))
-						}
-					}).Return("recovered-jwt", sendErr)
-				he.httpWriter = httpWriter
-				err = he.exportToHTTP(ctx, &collector.HealthData{MachineID: "node-1", Timestamp: time.Now()})
-				if replayFails {
-					require.ErrorIs(t, err, sendErr)
-				} else {
-					require.NoError(t, err)
-				}
-				want := "recovered-jwt"
-				if concurrentRefresh {
-					want = "api-jwt"
-				}
-				stored, err := pkgmetadata.ReadMetadata(ctx, db, pkgmetadata.MetadataKeyToken)
-				require.NoError(t, err)
-				assert.Equal(t, want, stored, "late telemetry must preserve an intervening API refresh")
-				assert.Equal(t, want, cfg.AuthToken, "in-memory JWT should follow the stored winner")
-				httpWriter.AssertExpectations(t)
+			}))
+			defer server.Close()
+			base, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			auth := backendauth.New(func(context.Context) (agentstate.Enrollment, error) {
+				return agentstate.Enrollment{BaseURL: server.URL, SAK: "sak"}, nil
+			}, func(string) (backendclient.Client, error) {
+				return backendclient.NewWithHTTPClient(base, server.Client()), nil
 			})
-		}
+			ctx := context.Background()
+			require.NoError(t, auth.Seed(ctx, "A"))
+			db := setupTestDB(t)
+			defer db.Close()
+			cfg := &config.HealthExporterConfig{Interval: metav1.Duration{Duration: time.Minute}, Timeout: metav1.Duration{Duration: time.Second}, MetricsEndpoint: server.URL + "/v1/metrics", LogsEndpoint: server.URL + "/v1/logs", RetryMaxAttempts: 1}
+			if logsOnly {
+				cfg.MetricsEndpoint = ""
+			}
+			exporter, err := New(ctx, WithConfig(cfg), WithAuthentication(auth), WithHTTPClient(server.Client()), WithDatabaseConnections(db, db), WithMachineID("node"))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, exporter.Stop()) }()
+			data := &collector.HealthData{MachineID: "node", Timestamp: time.Now(), Metrics: []pkgmetrics.Metric{{Name: "test_metric", Value: 42, UnixMilliseconds: time.Now().UnixMilli()}}}
+			require.NoError(t, exporter.(*healthExporter).exportToHTTP(ctx, data))
+			token, err := auth.GetJWT(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "C", token)
+			require.EqualValues(t, 1, enrolls.Load())
+			expected := 3
+			if logsOnly {
+				expected = 2
+			}
+			require.EqualValues(t, expected, uploads.Load())
+			var count int
+			require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken).Scan(&count))
+			require.Zero(t, count)
+			require.Empty(t, cfg.AuthToken)
+		})
 	}
 }

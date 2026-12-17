@@ -82,6 +82,9 @@ func metadataCommand(cliContext *cli.Context) error {
 	if setKey == "" || setValue == "" { // no update/insert needed
 		return nil
 	}
+	if setKey == pkgmetadata.MetadataKeyToken {
+		return fmt.Errorf("JWTs are managed in memory; use fleetint enroll to configure credentials")
+	}
 	// Both names address one persisted value, including on older installations.
 	if setKey == "agent_uuid" {
 		setKey = pkgmetadata.MetadataKeyMachineID

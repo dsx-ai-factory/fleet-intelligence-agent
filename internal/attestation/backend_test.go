@@ -29,6 +29,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 )
 
@@ -37,9 +39,6 @@ type stubState struct {
 	baseOK    bool
 	baseErr   error
 	jwt       string
-	jwtOK     bool
-	jwtErr    error
-	setJWT    string
 	sak       string
 	agentUUID string
 	agentOK   bool
@@ -50,8 +49,6 @@ func (s *stubState) GetBackendBaseURL(context.Context) (string, bool, error) {
 	return s.baseURL, s.baseOK, s.baseErr
 }
 func (s *stubState) SetBackendBaseURL(context.Context, string) error { return nil }
-func (s *stubState) GetJWT(context.Context) (string, bool, error)    { return s.jwt, s.jwtOK, s.jwtErr }
-func (s *stubState) SetJWT(_ context.Context, v string) error        { s.setJWT = v; s.jwt = v; return nil }
 func (s *stubState) GetSAK(context.Context) (string, bool, error)    { return s.sak, s.sak != "", nil }
 func (s *stubState) SetSAK(context.Context, string) error            { return nil }
 func (s *stubState) GetAgentUUID(context.Context) (string, bool, error) {
@@ -128,9 +125,7 @@ func (c *recordingClient) SubmitAttestation(_ context.Context, agentUUID string,
 func TestAttestationBackendRecoversJWTWithoutInventory(t *testing.T) {
 	for _, operation := range []string{"nonce", "submit"} {
 		t.Run(operation, func(t *testing.T) {
-			original := newBackendClient
-			t.Cleanup(func() { newBackendClient = original })
-			state := &stubState{baseURL: "https://backend.example.com", baseOK: true, jwt: "expired", jwtOK: true, sak: "sak"}
+			state := &stubState{baseURL: "https://backend.example.com", baseOK: true, jwt: "expired", sak: "sak"}
 			calls, enrolls := 0, 0
 			client := &recordingClient{enrollFn: func(sak string) (string, error) {
 				enrolls++
@@ -153,16 +148,21 @@ func TestAttestationBackendRecoversJWTWithoutInventory(t *testing.T) {
 				return &backendclient.NonceResponse{Nonce: "nonce"}, nil
 			}
 			client.submitFn = check
-			newBackendClient = func(string) (backendclient.Client, error) { return client, nil }
+			factory := func(string) (backendclient.Client, error) { return client, nil }
+			auth := testAuth(t, state, factory)
 			if operation == "nonce" {
-				nonce, _, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "expired")
+				nonce, _, err := NewStateNonceProvider(auth).GetNonce(context.Background(), "node-1", "expired")
 				require.NoError(t, err)
 				require.Equal(t, "nonce", nonce)
-				require.Equal(t, "fresh", state.jwt)
+				token, err := auth.GetJWT(context.Background())
+				require.NoError(t, err)
+				require.Equal(t, "fresh", token)
 			} else {
-				require.NoError(t, NewStateBackendSubmitter(state).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "expired"))
+				require.NoError(t, NewStateBackendSubmitter(state, auth).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "expired"))
 			}
-			require.Equal(t, "fresh", state.jwt)
+			token, err := auth.GetJWT(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, "fresh", token)
 			require.Equal(t, 2, calls)
 			require.Equal(t, 1, enrolls)
 		})
@@ -197,34 +197,7 @@ func TestToAttestationRequest(t *testing.T) {
 	require.Nil(t, toAttestationRequest(nil))
 }
 
-func TestStateBackendClientFactory(t *testing.T) {
-	orig := newBackendClient
-	t.Cleanup(func() { newBackendClient = orig })
-
-	client := &recordingClient{}
-	newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
-		require.Equal(t, "https://backend.example.com", rawBaseURL)
-		return client, nil
-	}
-
-	factory := &stateBackendClientFactory{state: &stubState{baseURL: "https://backend.example.com", baseOK: true}}
-	got, err := factory.client(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, client, got)
-
-	_, err = (&stateBackendClientFactory{}).client(context.Background())
-	require.ErrorContains(t, err, "requires agent state")
-
-	_, err = (&stateBackendClientFactory{state: &stubState{baseErr: errors.New("boom")}}).client(context.Background())
-	require.ErrorContains(t, err, "boom")
-
-	_, err = (&stateBackendClientFactory{state: &stubState{baseOK: false}}).client(context.Background())
-	require.ErrorContains(t, err, "backend base URL not available")
-}
-
 func TestStateProvidersAndSubmitter(t *testing.T) {
-	orig := newBackendClient
-	t.Cleanup(func() { newBackendClient = orig })
 
 	recording := &recordingClient{
 		nonceResp: &backendclient.NonceResponse{
@@ -233,29 +206,29 @@ func TestStateProvidersAndSubmitter(t *testing.T) {
 			JWTAssertion:          "new-jwt",
 		},
 	}
-	newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
+	factory := func(rawBaseURL string) (backendclient.Client, error) {
 		require.Equal(t, "https://backend.example.com", rawBaseURL)
 		return recording, nil
 	}
 
 	state := &stubState{
 		baseURL: "https://backend.example.com", baseOK: true,
-		jwt: "jwt-token", jwtOK: true,
+		jwt:       "jwt-token",
 		agentUUID: "node-1", agentOK: true,
 	}
 
-	jwtProvider := NewStateJWTProvider(state)
+	auth := testAuth(t, state, factory)
+	jwtProvider := auth
 	jwt, err := jwtProvider.GetJWT(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "jwt-token", jwt)
-	require.NoError(t, state.SetJWT(context.Background(), "updated"))
-	require.Equal(t, "updated", state.setJWT)
+	require.NoError(t, auth.Seed(context.Background(), "updated"))
 
 	agentUUID, err := NewStateAgentUUIDProvider(state)(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "node-1", agentUUID)
 
-	nonce, ts, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "jwt-token")
+	nonce, ts, err := NewStateNonceProvider(auth).GetNonce(context.Background(), "node-1", "jwt-token")
 	require.NoError(t, err)
 	require.Equal(t, "abc123", nonce)
 	require.Equal(t, time.Unix(10, 0).UTC(), ts)
@@ -267,7 +240,7 @@ func TestStateProvidersAndSubmitter(t *testing.T) {
 			Evidences:  []EvidenceItem{{Arch: "BLACKWELL"}},
 		},
 	}
-	err = NewStateBackendSubmitter(state).Submit(context.Background(), result, "jwt-token")
+	err = NewStateBackendSubmitter(state, auth).Submit(context.Background(), result, "jwt-token")
 	require.NoError(t, err)
 	require.Equal(t, "node-1", recording.lastAgentUUID)
 	// Submission must use the shared token updated since the caller read it.
@@ -276,30 +249,29 @@ func TestStateProvidersAndSubmitter(t *testing.T) {
 	require.Equal(t, "BLACKWELL", recording.lastReq.AttestationData.SDKResponse.Evidences[0].Arch)
 
 	recording.lastAgentUUID = ""
-	err = NewStateBackendSubmitter(state).Submit(context.Background(), &Result{}, "jwt-token")
+	err = NewStateBackendSubmitter(state, auth).Submit(context.Background(), &Result{}, "jwt-token")
 	require.NoError(t, err)
 	require.Equal(t, "node-1", recording.lastAgentUUID)
 }
 
 func TestStateBackendSubmitterMissingStateDoesNotPanic(t *testing.T) {
-	err := NewStateBackendSubmitter(nil).Submit(context.Background(), &Result{}, "jwt-token")
+	err := NewStateBackendSubmitter(nil, nil).Submit(context.Background(), &Result{}, "jwt-token")
 	require.ErrorIs(t, err, ErrNotEnrolled)
 	require.ErrorContains(t, err, "agent UUID not available")
 }
 
 func TestStateProvidersPropagateBackendClientConstructionErrors(t *testing.T) {
-	orig := newBackendClient
-	t.Cleanup(func() { newBackendClient = orig })
 
-	newBackendClient = func(string) (backendclient.Client, error) {
+	factory := func(string) (backendclient.Client, error) {
 		return nil, errors.New("construct failed")
 	}
 	state := &stubState{baseURL: "https://backend.example.com", baseOK: true}
+	auth := testAuth(t, state, factory)
 
-	_, _, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "jwt-token")
+	_, _, err := NewStateNonceProvider(auth).GetNonce(context.Background(), "node-1", "jwt-token")
 	require.ErrorContains(t, err, "construct failed")
 
-	err = NewStateBackendSubmitter(state).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "jwt-token")
+	err = NewStateBackendSubmitter(state, auth).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "jwt-token")
 	require.ErrorContains(t, err, "construct failed")
 }
 
@@ -370,27 +342,28 @@ func TestManagerPreservesNonceRefresh(t *testing.T) {
 			defer server.Close()
 			baseURL, err := url.Parse(server.URL)
 			require.NoError(t, err)
-			original := newBackendClient
-			t.Cleanup(func() { newBackendClient = original })
-			newBackendClient = func(string) (backendclient.Client, error) {
+			factory := func(string) (backendclient.Client, error) {
 				return backendclient.NewWithHTTPClient(baseURL, server.Client()), nil
 			}
-			state := &stubState{baseURL: server.URL, baseOK: true, jwt: "caller-jwt", jwtOK: true, sak: "sak"}
-			provider := &jwtProviderAfterRead{JWTProvider: NewStateJWTProvider(state), afterRead: func() {
+			state := &stubState{baseURL: server.URL, baseOK: true, jwt: "caller-jwt", sak: "sak"}
+			auth := testAuth(t, state, factory)
+			provider := &jwtProviderAfterRead{JWTProvider: auth, afterRead: func() {
 				if tc.shared {
-					require.NoError(t, state.SetJWT(context.Background(), "shared-jwt"))
+					require.NoError(t, auth.Seed(context.Background(), "shared-jwt"))
 				}
 			}}
 			manager := NewManager(
 				func(context.Context) (string, error) { return "node-1", nil },
-				provider, NewStateNonceProvider(state),
+				provider, NewStateNonceProvider(auth),
 				&testEvidenceCollector{resp: &SDKResponse{ResultCode: 200}},
-				NewStateBackendSubmitter(state), AttestationConfig{},
+				NewStateBackendSubmitter(state, auth), AttestationConfig{},
 			)
 			result, err := manager.CollectOnce(context.Background())
 			require.NoError(t, err)
 			require.True(t, result.Success)
-			require.Equal(t, tc.want, state.jwt)
+			token, err := auth.GetJWT(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, token)
 			require.EqualValues(t, 1, submissions.Load())
 			if tc.recover {
 				require.EqualValues(t, 1, enrolls.Load())
@@ -401,4 +374,20 @@ func TestManagerPreservesNonceRefresh(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (s *stubState) GetEnrollment(context.Context) (agentstate.Enrollment, error) {
+	sak := s.sak
+	if sak == "" {
+		sak = "sak"
+	}
+	return agentstate.Enrollment{BaseURL: s.baseURL, SAK: sak}, s.baseErr
+}
+func testAuth(t *testing.T, state *stubState, factory backendauth.ClientFactory) *backendauth.Manager {
+	t.Helper()
+	auth := backendauth.New(state.GetEnrollment, factory)
+	if state.jwt != "" {
+		require.NoError(t, auth.Seed(context.Background(), state.jwt))
+	}
+	return auth
 }

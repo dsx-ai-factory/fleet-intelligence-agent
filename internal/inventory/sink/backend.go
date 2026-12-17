@@ -18,6 +18,7 @@ package sink
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
@@ -31,24 +32,21 @@ import (
 )
 
 type backendSink struct {
-	state         agentstate.State
-	clientFactory func(rawBaseURL string) (backendclient.Client, error)
+	state agentstate.State
+	auth  *backendauth.Manager
 }
 
 // NewBackendSink creates the backend inventory sink.
-func NewBackendSink(state agentstate.State) inventory.Sink {
-	return &backendSink{
-		state:         state,
-		clientFactory: backendclient.New,
-	}
+func NewBackendSink(state agentstate.State, auth *backendauth.Manager) inventory.Sink {
+	return &backendSink{state: state, auth: auth}
 }
 
 func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) error {
 	if s.state == nil {
 		return fmt.Errorf("inventory backend export requires agent state")
 	}
-	if s.clientFactory == nil {
-		return fmt.Errorf("inventory backend export requires backend client factory")
+	if s.auth == nil {
+		return fmt.Errorf("inventory backend export requires authentication manager")
 	}
 	if snap == nil {
 		return fmt.Errorf("inventory backend export requires inventory snapshot")
@@ -61,14 +59,6 @@ func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) erro
 		log.Logger.Infow("inventory export skipped: agent not enrolled (no backend URL)")
 		return inventory.ErrNotReady
 	}
-	jwt, ok, err := s.state.GetJWT(ctx)
-	if err != nil {
-		return err
-	}
-	if !ok || jwt == "" {
-		log.Logger.Infow("inventory export skipped: agent not enrolled (no JWT)")
-		return inventory.ErrNotReady
-	}
 	agentUUID, ok, err := s.state.GetAgentUUID(ctx)
 	if err != nil {
 		return err
@@ -76,10 +66,6 @@ func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) erro
 	if !ok || agentUUID == "" {
 		log.Logger.Infow("inventory export skipped: agent not enrolled (no agent UUID)")
 		return inventory.ErrNotReady
-	}
-	client, err := s.clientFactory(baseURL)
-	if err != nil {
-		return fmt.Errorf("create backend client: %w", err)
 	}
 	req := mapper.ToNodeUpsertRequest(snap)
 	nodeGroup, nodeGroupOK, computeZone, computeZoneOK, err := s.state.GetNodePlacement(ctx)
@@ -104,11 +90,14 @@ func (s *backendSink) Export(ctx context.Context, snap *inventory.Snapshot) erro
 	outbound.LogIssues("inventory-backend-sink", "NodeUpsertRequest", outbound.ValidateNodeUpsertRequest(req), "agent_uuid", agentUUID)
 
 	var resp *backendclient.NodeUpsertResponse
-	_, err = backendauth.Retry(ctx, s.state, client, jwt, func(ctx context.Context, token string) error {
+	err = s.auth.Request(ctx, func(ctx context.Context, client backendclient.Client, token string) error {
 		var requestErr error
 		resp, requestErr = client.UpsertNode(ctx, agentUUID, req, token)
 		return requestErr
 	})
+	if errors.Is(err, backendauth.ErrNotEnrolled) {
+		return inventory.ErrNotReady
+	}
 	if err != nil {
 		return err
 	}

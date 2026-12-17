@@ -88,12 +88,51 @@ func (s *sqliteState) SetBackendBaseURL(ctx context.Context, value string) error
 	return s.setMetadata(ctx, MetadataKeyBackendBaseURL, value)
 }
 
-func (s *sqliteState) GetJWT(ctx context.Context) (string, bool, error) {
-	return s.getMetadata(ctx, pkgmetadata.MetadataKeyToken)
+func (s *sqliteState) GetEnrollment(ctx context.Context) (Enrollment, error) {
+	db, err := s.openReadOnly()
+	if err != nil {
+		return Enrollment{}, err
+	}
+	defer db.Close()
+	return ReadEnrollment(ctx, db)
 }
 
-func (s *sqliteState) SetJWT(ctx context.Context, value string) error {
-	return s.setMetadata(ctx, pkgmetadata.MetadataKeyToken, value)
+// ReadEnrollment reads credentials in one SQLite snapshot, including metadata
+// written by older agents that stored only endpoint-specific URLs.
+func ReadEnrollment(ctx context.Context, db *sql.DB) (Enrollment, error) {
+	rows, err := db.QueryContext(ctx, `SELECT key, value FROM gpud_metadata
+ WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint')`)
+	if err != nil {
+		return Enrollment{}, err
+	}
+	defer rows.Close()
+	values := make(map[string]string)
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return Enrollment{}, err
+		}
+		values[key] = value
+	}
+	if err := rows.Err(); err != nil {
+		return Enrollment{}, err
+	}
+	enrollment := Enrollment{SAK: values[MetadataKeySAKToken], Revision: values[MetadataKeyEnrolledAt]}
+	for _, key := range []string{MetadataKeyBackendBaseURL, "enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint"} {
+		if raw := values[key]; raw != "" {
+			if base, err := endpoint.DeriveBackendBaseURL(raw); err == nil {
+				enrollment.BaseURL = base
+				break
+			}
+		}
+	}
+	return enrollment, nil
+}
+
+// RemovePersistedJWT migrates old state without changing identity or credentials.
+func RemovePersistedJWT(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken)
+	return err
 }
 
 func (s *sqliteState) GetSAK(ctx context.Context) (string, bool, error) {

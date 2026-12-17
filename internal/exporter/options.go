@@ -26,6 +26,7 @@ import (
 	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
 	nvidiadcgm "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
 )
 
@@ -37,6 +38,7 @@ type ExporterOption func(*exporterOptions) error
 // exporterOptions holds dependencies and runtime options for the health exporter.
 // Configuration values should be sourced from config.HealthExporterConfig.
 type exporterOptions struct {
+	auth               *backendauth.Manager
 	config             *config.HealthExporterConfig
 	metricsStore       pkgmetrics.Store
 	eventStore         eventstore.Store
@@ -187,4 +189,9 @@ func (c *exporterOptions) setDefaults() {
 	c.httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
+}
+
+// WithAuthentication shares the process-wide manager with direct telemetry.
+func WithAuthentication(auth *backendauth.Manager) ExporterOption {
+	return func(o *exporterOptions) error { o.auth = auth; return nil }
 }

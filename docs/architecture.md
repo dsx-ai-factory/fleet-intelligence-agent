@@ -112,28 +112,33 @@ flowchart TD
 
 ## Backend authentication and JWT recovery
 
-Inventory, nonce, and attestation requests save a refreshed JWT when a successful
-backend response includes the `jwt_assertion` header. Each workflow can refresh
-credentials independently of telemetry uploads. A late response using an older
-JWT does not replace a token already updated by another backend workflow.
-Before a request, the agent uses the current JWT from shared state. If the backend
-returns HTTP `401`, the agent obtains a new JWT from `/v1/agent/enroll` using its
-stored service key, persists it, and retries the request once. Other HTTP errors,
-including `403`, do not trigger re-enrollment. The existing nonce response's
-`jwtAssertion` JSON field uses the same shared refresh handler as response
-headers. Once a header or another request has updated the stored JWT, an older
-nonce-body token cannot replace it. The attestation manager receives only the
-nonce and its timestamp; JWT persistence belongs to shared authentication handling.
-Inventory, nonce, and attestation use one authentication wrapper that installs
-refresh handling and performs 401 recovery for both the initial request and replay.
+Inventory, nonce, attestation, and direct telemetry share one thread-safe,
+in-memory authentication manager. SQLite stores the service access key (SAK),
+backend endpoint, enrollment revision, and node identity; it does not store JWTs.
+On upgrade, the daemon removes the old persisted JWT without changing identity
+or enrollment configuration. The SAK remains sensitive and requires the same
+state-file protections as before.
 
-Direct telemetry export handles refresh headers and re-enrollment for both
-metrics and logs, including uploads that contain only logs. A JWT obtained while
-sending metrics is used immediately for logs in the same export. A token obtained
-by re-enrollment is retained even if the retried upload fails. Telemetry saves a
-returned JWT once after the send completes. Replacing an existing token uses an
-atomic conditional write against the JWT that started the export, preserving
-an intervening API refresh and synchronizing the in-memory token with shared state.
+On first use after startup, the manager exchanges the SAK at `/v1/agent/enroll`
+for a JWT. Successful responses can refresh that JWT through the `jwt_assertion`
+header or the nonce response's `jwtAssertion` JSON field. Headers take precedence
+when both are present. Refreshes are accepted only if the session still contains
+the JWT used by that request, so a late response cannot replace another accepted
+refresh. JWTs are never copied back into SQLite.
+
+On HTTP `401`, the manager reuses a concurrently refreshed token or exchanges
+the SAK and retries once. Concurrent acquisition and recovery share the same
+exchange. Other HTTP errors, including `403`, do not trigger re-enrollment.
+The recovered JWT stays in memory even if the replay fails or is canceled.
+Metrics and logs use the same manager, so a refresh from one signal is available
+to the next signal and to API workflows immediately.
+
+An endpoint, SAK, or enrollment revision change starts a new session; unenrollment
+clears the active session. Old in-flight responses update only their old session.
+The enrollment CLI retains its initial JWT in memory for its best-effort inventory
+sync. After a process restart, the agent obtains a new JWT using the stored SAK.
+JWT-to-JWT renewal remains supported for compatibility with the current backend;
+requiring the SAK for every renewal is a separate backend protocol change.
 
 When telemetry uses the OTel gateway, the gateway owns its backend JWT; agents do
 not send their JWTs to it. Metrics and logs share the gateway's authentication

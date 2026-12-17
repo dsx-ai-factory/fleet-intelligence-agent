@@ -55,6 +55,7 @@ import (
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentidentity"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/attestation"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory"
@@ -67,6 +68,7 @@ import (
 
 // Server is a simplified health metrics exporter server
 type Server struct {
+	auth        *backendauth.Manager
 	auditLogger log.AuditLogger
 	dbRW        *sql.DB
 	dbRO        *sql.DB
@@ -130,6 +132,11 @@ func initializeDatabases(ctx context.Context, cfg *config.Config) (*sql.DB, *sql
 		dbRO.Close()
 		dbRW.Close()
 		return nil, nil, fmt.Errorf("failed to create metadata table: %w", err)
+	}
+	if err := agentstate.RemovePersistedJWT(ctx, dbRW); err != nil {
+		dbRO.Close()
+		dbRW.Close()
+		return nil, nil, fmt.Errorf("remove old persisted JWT: %w", err)
 	}
 	if err := config.SecureStateFilePermissions(stateFile); err != nil {
 		dbRO.Close()
@@ -415,6 +422,9 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *config.Config
 	promRecorder := pkgmetricsrecorder.NewPrometheusRecorder(ctx, 15*time.Minute, dbRO)
 	promRecorder.Start()
 
+	s.auth = backendauth.New(func(ctx context.Context) (agentstate.Enrollment, error) {
+		return agentstate.ReadEnrollment(ctx, dbRO)
+	})
 	s.startInventoryLoop(loopCtx, config, dcgmInstance)
 	s.startAttestationLoop(loopCtx, config)
 
@@ -429,6 +439,7 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *config.Config
 			exporter.WithComponentsRegistry(s.componentsRegistry),
 			exporter.WithDCGM(dcgmInstance),
 			exporter.WithDatabaseConnections(dbRW, dbRO),
+			exporter.WithAuthentication(s.auth),
 			exporter.WithMachineID(agentUUID),
 		)
 		if err != nil {
@@ -485,7 +496,7 @@ func (s *Server) startInventoryLoop(
 			AttestationIntervalSeconds:  attestationIntervalSeconds,
 		},
 	)
-	sink := inventorysink.NewBackendSink(agentstate.NewSQLite())
+	sink := inventorysink.NewBackendSink(agentstate.NewSQLite(), s.auth)
 	manager := inventory.NewManager(source, sink, inventory.InventoryConfig{
 		Interval:      interval,
 		RetryInterval: inventory.DefaultRetryInterval,
@@ -518,10 +529,10 @@ func (s *Server) startAttestationLoop(ctx context.Context, cfg *config.Config) {
 	state := agentstate.NewSQLite()
 	manager := attestation.NewManager(
 		attestation.NewStateAgentUUIDProvider(state),
-		attestation.NewStateJWTProvider(state),
-		attestation.NewStateNonceProvider(state),
+		s.auth,
+		attestation.NewStateNonceProvider(s.auth),
 		attestation.NewCLIEvidenceCollector(timeout),
-		attestation.NewStateBackendSubmitter(state),
+		attestation.NewStateBackendSubmitter(state, s.auth),
 		attestation.AttestationConfig{
 			Interval:      interval,
 			RetryInterval: attestation.DefaultRetryInterval,

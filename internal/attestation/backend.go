@@ -25,8 +25,6 @@ import (
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 )
 
-var newBackendClient = backendclient.New
-
 func toAttestationRequest(r *Result) *backendclient.AttestationRequest {
 	if r == nil {
 		return nil
@@ -61,66 +59,42 @@ func toAttestationRequest(r *Result) *backendclient.AttestationRequest {
 	return req
 }
 
-type stateBackendClientFactory struct {
-	state agentstate.State
+type stateNonceProvider struct{ auth *backendauth.Manager }
+
+func NewStateNonceProvider(auth *backendauth.Manager) NonceProvider {
+	return &stateNonceProvider{auth: auth}
 }
 
-func (f *stateBackendClientFactory) client(ctx context.Context) (backendclient.Client, error) {
-	if f.state == nil {
-		return nil, fmt.Errorf("backend client factory requires agent state")
-	}
-	baseURL, ok, err := f.state.GetBackendBaseURL(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !ok || baseURL == "" {
-		return nil, fmt.Errorf("%w: backend base URL not available in agent state", ErrNotEnrolled)
-	}
-	return newBackendClient(baseURL)
-}
-
-type stateNonceProvider struct {
-	factory *stateBackendClientFactory
-}
-
-// NewStateNonceProvider creates a nonce provider that resolves backend state dynamically.
-func NewStateNonceProvider(state agentstate.State) NonceProvider {
-	return &stateNonceProvider{factory: &stateBackendClientFactory{state: state}}
-}
-
-func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string) (string, time.Time, error) {
-	client, err := p.factory.client(ctx)
-	if err != nil {
-		return "", time.Time{}, err
-	}
+func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, _ string) (string, time.Time, error) {
 	var nonce string
 	var ts time.Time
-	_, err = backendauth.Retry(ctx, p.factory.state, client, jwt, func(ctx context.Context, token string) error {
+	err := p.auth.Request(ctx, func(ctx context.Context, client backendclient.Client, jwt string) error {
 		var requestErr error
-		nonce, ts, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, token)
+		nonce, ts, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, jwt)
 		return requestErr
 	})
 	return nonce, ts, err
 }
 
 type stateSubmitter struct {
-	factory *stateBackendClientFactory
+	state agentstate.State
+	auth  *backendauth.Manager
 }
 
 // NewStateBackendSubmitter creates a submitter that resolves backend state dynamically.
-func NewStateBackendSubmitter(state agentstate.State) Submitter {
-	return &stateSubmitter{factory: &stateBackendClientFactory{state: state}}
+func NewStateBackendSubmitter(state agentstate.State, auth *backendauth.Manager) Submitter {
+	return &stateSubmitter{state: state, auth: auth}
 }
 
-func (s *stateSubmitter) Submit(ctx context.Context, result *Result, jwt string) error {
+func (s *stateSubmitter) Submit(ctx context.Context, result *Result, _ string) error {
 	if result == nil {
 		return fmt.Errorf("attestation submission requires result")
 	}
 	if result.AgentUUID == "" {
-		if s.factory == nil || s.factory.state == nil {
+		if s.state == nil {
 			return fmt.Errorf("%w: agent UUID not available in agent state", ErrNotEnrolled)
 		}
-		agentUUID, ok, err := s.factory.state.GetAgentUUID(ctx)
+		agentUUID, ok, err := s.state.GetAgentUUID(ctx)
 		if err != nil {
 			return err
 		}
@@ -131,12 +105,7 @@ func (s *stateSubmitter) Submit(ctx context.Context, result *Result, jwt string)
 		cloned.AgentUUID = agentUUID
 		result = &cloned
 	}
-	client, err := s.factory.client(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = backendauth.Retry(ctx, s.factory.state, client, jwt, func(ctx context.Context, token string) error {
-		return NewBackendSubmitter(client).Submit(ctx, result, token)
+	return s.auth.Request(ctx, func(ctx context.Context, client backendclient.Client, jwt string) error {
+		return NewBackendSubmitter(client).Submit(ctx, result, jwt)
 	})
-	return err
 }

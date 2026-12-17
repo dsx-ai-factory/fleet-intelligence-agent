@@ -18,12 +18,13 @@ package attestation
 
 import (
 	"context"
-	"errors"
 	"time"
+
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 )
 
 // ErrNotEnrolled indicates attestation cannot run yet because the agent is not enrolled.
-var ErrNotEnrolled = errors.New("agent not enrolled")
+var ErrNotEnrolled = backendauth.ErrNotEnrolled
 
 // Result is the agent-owned attestation state model for the new backend sync loop.
 type Result struct {

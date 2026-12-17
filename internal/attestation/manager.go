@@ -278,29 +278,6 @@ func (s *backendSubmitter) Submit(ctx context.Context, result *Result, jwt strin
 	return s.client.SubmitAttestation(ctx, result.AgentUUID, req, jwt)
 }
 
-type stateJWTProvider struct {
-	state agentstate.State
-}
-
-// NewStateJWTProvider returns a JWT provider backed by persisted agent state.
-func NewStateJWTProvider(state agentstate.State) JWTProvider {
-	return &stateJWTProvider{state: state}
-}
-
-func (p *stateJWTProvider) GetJWT(ctx context.Context) (string, error) {
-	if p.state == nil {
-		return "", fmt.Errorf("jwt provider requires agent state")
-	}
-	value, ok, err := p.state.GetJWT(ctx)
-	if err != nil {
-		return "", err
-	}
-	if !ok || value == "" {
-		return "", fmt.Errorf("%w: jwt not available in agent state", ErrNotEnrolled)
-	}
-	return value, nil
-}
-
 // NewStateAgentUUIDProvider returns an agent UUID provider backed by persisted agent state.
 func NewStateAgentUUIDProvider(state agentstate.State) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {

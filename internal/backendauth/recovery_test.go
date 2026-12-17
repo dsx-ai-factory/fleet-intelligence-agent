@@ -19,9 +19,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,233 +35,336 @@ import (
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 )
 
-type testState struct {
-	agentstate.State
-	mu          sync.Mutex
-	jwt         string
-	getErr      error
-	getErrAfter int
-	reads       int
-	setErr      error
-}
-
-func (s *testState) GetJWT(context.Context) (string, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reads++
-	if s.reads > s.getErrAfter {
-		return s.jwt, true, s.getErr
-	}
-	return s.jwt, true, nil
-}
-func (s *testState) SetJWT(_ context.Context, v string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.setErr != nil {
-		return s.setErr
-	}
-	s.jwt = v
-	return nil
-}
-func (*testState) GetSAK(context.Context) (string, bool, error) { return "sak", true, nil }
-
 type testClient struct {
 	backendclient.Client
-	enrolls atomic.Int32
+	enroll func(context.Context, string) (string, error)
 }
 
-func (c *testClient) Enroll(context.Context, string) (string, error) {
-	c.enrolls.Add(1)
-	return "fresh", nil
+func (c *testClient) Enroll(ctx context.Context, sak string) (string, error) {
+	return c.enroll(ctx, sak)
 }
-
-func TestConcurrentBackendRecovery(t *testing.T) {
-	state := &testState{jwt: "expired"}
-	client := &testClient{}
-	const n = 8
-	var wg sync.WaitGroup
-	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := Retry(context.Background(), state, client, "expired", func(_ context.Context, token string) error {
-				if token == "expired" {
-					return &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
-				}
-				if token != "fresh" {
-					t.Errorf("unexpected token")
-				}
-				return nil
-			})
-			errs <- err
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		require.NoError(t, err)
-	}
-	require.EqualValues(t, 1, client.enrolls.Load())
+func testManager(client backendclient.Client) *Manager {
+	return New(func(context.Context) (agentstate.Enrollment, error) {
+		return agentstate.Enrollment{BaseURL: "https://backend.example.com", SAK: "sak"}, nil
+	}, func(string) (backendclient.Client, error) { return client, nil })
 }
-
-// Each workflow must refresh without a metrics upload, including after recovery.
-func TestWorkflowResponseRefresh(t *testing.T) {
-	for _, operation := range []string{"inventory", "nonce", "attestation"} {
-		for _, expired := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/expired=%t", operation, expired), func(t *testing.T) {
-				state := &testState{jwt: "initial"}
-				enrolls := 0
-				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path == "/v1/agent/enroll" {
-						enrolls++
-						assert.Equal(t, "Bearer sak", r.Header.Get("Authorization"))
-						_, _ = w.Write([]byte(`{"jwtAssertion":"recovered"}`))
-						return
-					}
-					if expired && r.Header.Get("Authorization") == "Bearer initial" {
-						w.Header().Set("jwt_assertion", "must-ignore")
-						w.WriteHeader(http.StatusUnauthorized)
-						return
-					}
-					want := "initial"
-					if expired {
-						want = "recovered"
-					}
-					assert.Equal(t, "Bearer "+want, r.Header.Get("Authorization"))
-					w.Header().Set("jwt_assertion", "fresh-header")
-					_, _ = w.Write([]byte(`{"nodeGroup":"group","computeZone":"zone","nonce":"nonce"}`))
-				}))
-				defer server.Close()
-				baseURL, err := url.Parse(server.URL)
-				require.NoError(t, err)
-				client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-				ctx := context.Background()
-				_, err = Retry(ctx, state, client, "initial", func(ctx context.Context, jwt string) error {
-					switch operation {
-					case "inventory":
-						_, err := client.UpsertNode(ctx, "node", &backendclient.NodeUpsertRequest{}, jwt)
-						return err
-					case "nonce":
-						_, err := client.GetNonce(ctx, "node", jwt)
-						return err
-					default:
-						return client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, jwt)
-					}
-				})
-				require.NoError(t, err)
-				jwt, _, err := state.GetJWT(ctx)
-				require.NoError(t, err)
-				require.Equal(t, "fresh-header", jwt)
-				if expired {
-					require.Equal(t, 1, enrolls)
-				} else {
-					require.Zero(t, enrolls)
-				}
-			})
-		}
+func TestConcurrentAcquisitionAndRecovery(t *testing.T) {
+	for _, recover := range []bool{false, true} {
+		t.Run(fmt.Sprint(recover), func(t *testing.T) {
+			var enrolls atomic.Int32
+			m := testManager(&testClient{enroll: func(context.Context, string) (string, error) { enrolls.Add(1); return "fresh", nil }})
+			if recover {
+				require.NoError(t, m.Seed(context.Background(), "expired"))
+			}
+			var wg sync.WaitGroup
+			for range 32 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					err := m.Request(context.Background(), func(_ context.Context, _ backendclient.Client, jwt string) error {
+						if jwt == "expired" {
+							return &backendclient.HTTPStatusError{StatusCode: 401}
+						}
+						if jwt != "fresh" {
+							return fmt.Errorf("unexpected JWT")
+						}
+						return nil
+					})
+					assert.NoError(t, err)
+				}()
+			}
+			wg.Wait()
+			require.EqualValues(t, 1, enrolls.Load())
+		})
 	}
 }
-
-func TestLateResponseDoesNotOverwriteSharedJWT(t *testing.T) {
-	state := &testState{jwt: "older"}
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("jwt_assertion", "late")
-		_, _ = w.Write([]byte(`{"nodeGroup":"group","computeZone":"zone"}`))
-	}))
-	defer server.Close()
-	baseURL, err := url.Parse(server.URL)
-	require.NoError(t, err)
-	client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-	ctx := context.Background()
-	_, err = Retry(ctx, state, client, "older", func(ctx context.Context, jwt string) error {
-		// Another workflow updates state while this request is in flight.
-		if err := state.SetJWT(ctx, "newer"); err != nil {
-			return err
-		}
-		_, err := client.UpsertNode(ctx, "node", &backendclient.NodeUpsertRequest{}, jwt)
-		return err
-	})
-	require.NoError(t, err)
-	jwt, _, _ := state.GetJWT(ctx)
-	require.Equal(t, "newer", jwt)
+func TestFailedEnrollmentCanRetry(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprint(empty), func(t *testing.T) {
+			calls := 0
+			m := testManager(&testClient{enroll: func(context.Context, string) (string, error) {
+				calls++
+				if calls == 1 {
+					if empty {
+						return "", nil
+					}
+					return "", errors.New("unavailable")
+				}
+				return "fresh", nil
+			}})
+			_, err := m.GetJWT(context.Background())
+			require.Error(t, err)
+			jwt, err := m.GetJWT(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, "fresh", jwt)
+		})
+	}
 }
-
-func TestWorkflowIgnoresRefreshHeaderOnFailure(t *testing.T) {
+func TestRequestRetriesOnlyOnceAndOnly401(t *testing.T) {
 	for _, status := range []int{401, 403, 500} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			state := &testState{jwt: "initial"}
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("jwt_assertion", "invalid")
-				w.WriteHeader(status)
-			}))
-			defer server.Close()
-			baseURL, err := url.Parse(server.URL)
-			require.NoError(t, err)
-			client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-			ctx := context.Background()
-			_, err = Retry(ctx, state, client, "initial", func(ctx context.Context, jwt string) error {
-				return client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, jwt)
+			enrolls := 0
+			m := testManager(&testClient{enroll: func(context.Context, string) (string, error) { enrolls++; return "fresh", nil }})
+			require.NoError(t, m.Seed(context.Background(), "old"))
+			calls := 0
+			err := m.Request(context.Background(), func(context.Context, backendclient.Client, string) error {
+				calls++
+				return &backendclient.HTTPStatusError{StatusCode: status}
 			})
 			require.Error(t, err)
-			jwt, _, _ := state.GetJWT(ctx)
-			require.Equal(t, "initial", jwt)
-		})
-	}
-}
-
-func TestJWTRefreshPropagatesStateErrors(t *testing.T) {
-	for _, failure := range []string{"initial read", "header read", "header write"} {
-		t.Run(failure, func(t *testing.T) {
-			sentinel := errors.New("state unavailable")
-			state := &testState{jwt: "initial"}
-			if failure == "header write" {
-				state.setErr = sentinel
+			if status == 401 {
+				require.Equal(t, 2, calls)
+				require.Equal(t, 1, enrolls)
 			} else {
-				state.getErr = sentinel
-				if failure == "header read" {
-					state.getErrAfter = 1
-				}
+				require.Equal(t, 1, calls)
+				require.Zero(t, enrolls)
 			}
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("jwt_assertion", "fresh")
-				w.WriteHeader(http.StatusNoContent)
-			}))
-			defer server.Close()
-			baseURL, err := url.Parse(server.URL)
-			require.NoError(t, err)
-			client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-			_, err = Retry(context.Background(), state, client, "initial", func(ctx context.Context, jwt string) error {
-				if failure == "initial read" {
-					t.Error("request must not run when credential lookup fails")
-				}
-				return client.SubmitAttestation(ctx, "node", &backendclient.AttestationRequest{}, jwt)
-			})
-			require.ErrorIs(t, err, sentinel)
-			require.Equal(t, "initial", state.jwt)
 		})
 	}
 }
-
-func TestLateNonceBodyDoesNotOverwriteSharedJWT(t *testing.T) {
-	state := &testState{jwt: "older-request-jwt"}
+func TestEnrollmentChangesIsolateInflightResponses(t *testing.T) {
+	for _, field := range []string{"SAK", "endpoint", "revision", "unenroll"} {
+		t.Run(field, func(t *testing.T) {
+			enrollment := agentstate.Enrollment{BaseURL: "https://backend.example.com", SAK: "sak", Revision: "one"}
+			enrolls := 0
+			m := New(func(context.Context) (agentstate.Enrollment, error) { return enrollment, nil }, func(string) (backendclient.Client, error) {
+				return &testClient{enroll: func(context.Context, string) (string, error) { enrolls++; return "new-session", nil }}, nil
+			})
+			require.NoError(t, m.Seed(context.Background(), "old-session"))
+			old, err := m.getSession(context.Background())
+			require.NoError(t, err)
+			switch field {
+			case "SAK":
+				enrollment.SAK = "new-sak"
+			case "endpoint":
+				enrollment.BaseURL = "https://other.example.com"
+			case "revision":
+				enrollment.Revision = "two"
+			case "unenroll":
+				enrollment.SAK = ""
+			}
+			jwt, err := m.GetJWT(context.Background())
+			if field == "unenroll" {
+				require.ErrorIs(t, err, ErrNotEnrolled)
+				require.Empty(t, jwt)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "new-session", jwt)
+			old.observe("old-session", "late-response")
+			jwt, err = m.GetJWT(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, "new-session", jwt)
+			require.Equal(t, 1, enrolls)
+		})
+	}
+}
+func TestConcurrentRefreshKeepsFirstAcceptedResponse(t *testing.T) {
+	m := testManager(nil)
+	ctx := context.Background()
+	require.NoError(t, m.Seed(ctx, "A"))
+	s, err := m.getSession(ctx)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for _, jwt := range []string{"B", "C"} {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.observe("A", jwt) }()
+	}
+	wg.Wait()
+	token, err := m.GetJWT(ctx)
+	require.NoError(t, err)
+	require.Contains(t, []string{"B", "C"}, token)
+	s.observe("A", "late")
+	require.Equal(t, token, s.currentJWT())
+}
+func TestRestartAcquiresFromSAK(t *testing.T) {
+	enrolls := 0
+	client := &testClient{enroll: func(context.Context, string) (string, error) { enrolls++; return fmt.Sprintf("jwt-%d", enrolls), nil }}
+	first, err := testManager(client).GetJWT(context.Background())
+	require.NoError(t, err)
+	second, err := testManager(client).GetJWT(context.Background())
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+}
+func TestCanceledWaiterDoesNotDiscardSession(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	m := testManager(&testClient{enroll: func(context.Context, string) (string, error) { close(entered); <-release; return "fresh", nil }})
+	done := make(chan error, 1)
+	go func() { _, err := m.GetJWT(context.Background()); done <- err }()
+	<-entered
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := m.GetJWT(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	close(release)
+	require.NoError(t, <-done)
+	jwt, err := m.GetJWT(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "fresh", jwt)
+}
+func TestManagerRejectsMissingEnrollment(t *testing.T) {
+	m := New(func(context.Context) (agentstate.Enrollment, error) { return agentstate.Enrollment{}, nil })
+	_, err := m.GetJWT(context.Background())
+	require.ErrorIs(t, err, ErrNotEnrolled)
+}
+func TestAPIAndTelemetryShareResponseRefresh(t *testing.T) {
+	var enrolls atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"nonce":"nonce","jwtAssertion":"late-body-jwt"}`))
+		switch r.URL.Path {
+		case "/v1/agent/enroll":
+			enrolls.Add(1)
+			assert.Equal(t, "Bearer sak", r.Header.Get("Authorization"))
+			_, _ = io.WriteString(w, `{"jwtAssertion":"A"}`)
+		case "/v1/metrics":
+			assert.Equal(t, "Bearer A", r.Header.Get("Authorization"))
+			w.Header().Set("jwt_assertion", "B")
+			w.WriteHeader(204)
+		case "/v1/agent/nodes/node/nonce":
+			assert.Equal(t, "Bearer B", r.Header.Get("Authorization"))
+			w.Header().Set("jwt_assertion", "C")
+			_, _ = io.WriteString(w, `{"nonce":"nonce","jwtAssertion":"body-token"}`)
+		case "/v1/logs":
+			assert.Equal(t, "Bearer C", r.Header.Get("Authorization"))
+			w.WriteHeader(204)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer server.Close()
-	baseURL, err := url.Parse(server.URL)
+	base, err := url.Parse(server.URL)
 	require.NoError(t, err)
-	client := backendclient.NewWithHTTPClient(baseURL, server.Client())
-	ctx := context.Background()
-	_, err = Retry(ctx, state, client, "older-request-jwt", func(ctx context.Context, jwt string) error {
-		if err := state.SetJWT(ctx, "newer-jwt"); err != nil {
-			return err
-		}
-		_, err := client.GetNonce(ctx, "node", jwt)
-		return err
+	m := New(func(context.Context) (agentstate.Enrollment, error) {
+		return agentstate.Enrollment{BaseURL: server.URL, SAK: "sak"}, nil
+	}, func(string) (backendclient.Client, error) {
+		return backendclient.NewWithHTTPClient(base, server.Client()), nil
 	})
+	client := m.HTTPClient(server.Client())
+	res, err := client.Post(server.URL+"/v1/metrics", "application/json", strings.NewReader("{}"))
 	require.NoError(t, err)
-	jwt, _, err := state.GetJWT(ctx)
+	require.NoError(t, res.Body.Close())
+	require.NoError(t, m.Request(context.Background(), func(ctx context.Context, c backendclient.Client, jwt string) error {
+		_, err := c.GetNonce(ctx, "node", jwt)
+		return err
+	}))
+	res, err = client.Post(server.URL+"/v1/logs", "application/json", strings.NewReader("{}"))
 	require.NoError(t, err)
-	require.Equal(t, "newer-jwt", jwt)
+	require.NoError(t, res.Body.Close())
+	require.EqualValues(t, 1, enrolls.Load())
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func TestTelemetryRecoveryRetainsJWTWhenReplayCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	enrolls := 0
+	m := testManager(&testClient{enroll: func(context.Context, string) (string, error) { enrolls++; return "recovered", nil }})
+	require.NoError(t, m.Seed(ctx, "old"))
+	attempts := 0
+	base := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+		}
+		assert.Equal(t, "Bearer recovered", r.Header.Get("Authorization"))
+		cancel()
+		return nil, context.Canceled
+	})}
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://backend.example.com/v1/metrics", strings.NewReader("payload"))
+	require.NoError(t, err)
+	_, err = m.HTTPClient(base).Do(req)
+	require.ErrorIs(t, err, context.Canceled)
+	token, err := m.GetJWT(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "recovered", token)
+	require.Equal(t, 1, enrolls)
+}
+func TestTelemetryRejectsDifferentOrigin(t *testing.T) {
+	m := testManager(nil)
+	require.NoError(t, m.Seed(context.Background(), "secret"))
+	client := m.HTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("credentials sent to different origin")
+		return nil, nil
+	})})
+	_, err := client.Get("https://other.example.com/v1/metrics")
+	require.ErrorContains(t, err, "origin")
+}
+
+func TestCanceledEnrollmentSnapshotWaiter(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	m := New(func(context.Context) (agentstate.Enrollment, error) {
+		close(entered)
+		<-release
+		return agentstate.Enrollment{}, nil
+	})
+	done := make(chan error, 1)
+	go func() { _, err := m.GetJWT(context.Background()); done <- err }()
+	<-entered
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := m.GetJWT(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	close(release)
+	require.ErrorIs(t, <-done, ErrNotEnrolled)
+}
+
+func TestLateAPIAndTelemetryResponsesPreserveAcceptedRefresh(t *testing.T) {
+	for _, lateAPI := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late API=%v", lateAPI), func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				isAPI := strings.HasSuffix(r.URL.Path, "/nonce")
+				assert.Equal(t, "Bearer A", r.Header.Get("Authorization"))
+				if isAPI == lateAPI {
+					close(entered)
+					<-release
+					w.Header().Set("jwt_assertion", "late")
+				} else {
+					w.Header().Set("jwt_assertion", "winner")
+				}
+				if isAPI {
+					_, _ = io.WriteString(w, `{"nonce":"nonce"}`)
+				} else {
+					w.WriteHeader(204)
+				}
+			}))
+			defer server.Close()
+			base, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			m := New(func(context.Context) (agentstate.Enrollment, error) {
+				return agentstate.Enrollment{BaseURL: server.URL, SAK: "sak"}, nil
+			}, func(string) (backendclient.Client, error) {
+				return backendclient.NewWithHTTPClient(base, server.Client()), nil
+			})
+			require.NoError(t, m.Seed(context.Background(), "A"))
+			api := func() error {
+				return m.Request(context.Background(), func(ctx context.Context, c backendclient.Client, jwt string) error {
+					_, err := c.GetNonce(ctx, "node", jwt)
+					return err
+				})
+			}
+			telemetry := func() error {
+				res, err := m.HTTPClient(server.Client()).Post(server.URL+"/v1/metrics", "application/json", strings.NewReader("{}"))
+				if err != nil {
+					return err
+				}
+				return res.Body.Close()
+			}
+			late, first := telemetry, api
+			if lateAPI {
+				late, first = api, telemetry
+			}
+			done := make(chan error, 1)
+			go func() { done <- late() }()
+			<-entered
+			firstErr := first()
+			close(release)
+			require.NoError(t, firstErr)
+			require.NoError(t, <-done)
+			token, err := m.GetJWT(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, "winner", token)
+		})
+	}
 }

@@ -240,13 +240,7 @@ func TestBackendSubmitterValidationDoesNotBlockSubmit(t *testing.T) {
 }
 
 func TestStateJWTProviderAndAgentUUIDProviderErrors(t *testing.T) {
-	_, err := NewStateJWTProvider(nil).GetJWT(context.Background())
-	require.ErrorContains(t, err, "requires agent state")
-
-	_, err = NewStateJWTProvider(&stubState{}).GetJWT(context.Background())
-	require.ErrorContains(t, err, "jwt not available")
-
-	_, err = NewStateAgentUUIDProvider(nil)(context.Background())
+	_, err := NewStateAgentUUIDProvider(nil)(context.Background())
 	require.ErrorContains(t, err, "requires agent state")
 	_, err = NewStateAgentUUIDProvider(&stubState{})(context.Background())
 	require.ErrorContains(t, err, "agent UUID not available")

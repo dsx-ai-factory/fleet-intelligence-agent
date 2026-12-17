@@ -31,6 +31,7 @@ import (
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/collector"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/converter"
@@ -91,6 +92,11 @@ func NewHTTPWriter(httpClient *http.Client, otlpConverter converter.OTLPConverte
 // NewCollectorHTTPWriter creates a writer that never exchanges agent JWTs with a collector.
 func NewCollectorHTTPWriter(httpClient *http.Client, otlpConverter converter.OTLPConverter) HTTPWriter {
 	return &httpWriter{httpClient: httpClient, otlpConverter: otlpConverter, collectorMode: true}
+}
+
+// NewManagedHTTPWriter delegates authentication and 401 recovery to its HTTP transport.
+func NewManagedHTTPWriter(client *http.Client, converter converter.OTLPConverter) HTTPWriter {
+	return &httpWriter{httpClient: client, otlpConverter: converter, collectorMode: true}
 }
 
 // SetJWTRefreshFunc sets the JWT refresh function
@@ -157,7 +163,7 @@ func (w *httpWriter) Send(ctx context.Context, data *collector.HealthData, metri
 	}
 
 	// Return any refreshed token alongside the error so the caller can still
-	// persist it when only one signal failed.
+	// retain it in memory when only one signal failed.
 	if err := errors.Join(sendErrs...); err != nil {
 		return newToken, err
 	}
@@ -367,6 +373,15 @@ func (w *httpWriter) isUnauthorizedError(err error) bool {
 // result on every attempt. A 401 gets one retry with a refreshed JWT before this
 // check, so a second 401 means the refreshed token was rejected too.
 func isRetryableError(err error) bool {
+	// Managed telemetry can fail during SAK exchange before any upload response.
+	if errors.Is(err, backendauth.ErrNotEnrolled) {
+		return false
+	}
+	var statusErr *backendclient.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return isRetryableStatus(statusErr.StatusCode)
+	}
+
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) {
 		return true

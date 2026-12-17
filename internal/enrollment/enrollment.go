@@ -30,6 +30,7 @@ import (
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentidentity"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/endpoint"
@@ -83,13 +84,21 @@ func EnrollWithConfigAndMetadata(ctx context.Context, baseEndpoint, sakToken str
 		return fmt.Errorf("failed to initialize agent UUID: %w", err)
 	}
 	enrolledAt := time.Now().UTC()
-	if err := storeEnrollmentConfig(ctx, baseURL.String(), jwtToken, sakToken, enrolledAt, normalizedEnrollMetadata(metadata)); err != nil {
+	if err := storeEnrollmentConfig(ctx, baseURL.String(), sakToken, enrolledAt, normalizedEnrollMetadata(metadata)); err != nil {
 		return fmt.Errorf("failed to store configuration: %w", err)
+	}
+	// The enrollment command uses its freshly validated configuration for this
+	// one sync. The daemon reads persisted enrollment on every operation.
+	auth := backendauth.New(func(context.Context) (agentstate.Enrollment, error) {
+		return agentstate.Enrollment{BaseURL: baseURL.String(), SAK: sakToken, Revision: enrolledAt.Format(time.RFC3339Nano)}, nil
+	}, newBackendClient)
+	if err := auth.Seed(ctx, jwtToken); err != nil {
+		return err
 	}
 	syncCtx, cancel := context.WithTimeout(ctx, postEnrollInventorySyncTimeout)
 	defer cancel()
 	if err := runWithContext(syncCtx, func() error {
-		return syncInventoryAfterEnroll(syncCtx, cfg)
+		return syncInventoryAfterEnroll(syncCtx, cfg, auth)
 	}); err != nil {
 		log.Logger.Warnw("post-enroll inventory sync failed", "error", err)
 	}
@@ -148,7 +157,7 @@ func trimmedOptionalString(value *string) *string {
 	return &trimmed
 }
 
-func storeConfigInMetadata(ctx context.Context, baseURL, jwtToken, sakToken string, enrolledAt time.Time, metadata EnrollMetadata) error {
+func storeConfigInMetadata(ctx context.Context, baseURL, sakToken string, enrolledAt time.Time, metadata EnrollMetadata) error {
 	stateFile, err := config.DefaultStateFile()
 	if err != nil {
 		return fmt.Errorf("failed to get state file path: %w", err)
@@ -167,17 +176,24 @@ func storeConfigInMetadata(ctx context.Context, baseURL, jwtToken, sakToken stri
 		return fmt.Errorf("failed to create metadata table: %w", err)
 	}
 
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, agentstate.MetadataKeySAKToken, sakToken); err != nil {
-		return fmt.Errorf("failed to set SAK token: %w", err)
+	// Persist credentials and enrollment revision atomically. Existing JWTs are
+	// removed during this compatible state migration; identity is unchanged.
+	tx, err := dbRW.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyToken, jwtToken); err != nil {
-		return fmt.Errorf("failed to set JWT token: %w", err)
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken); err != nil {
+		return err
 	}
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, agentstate.MetadataKeyBackendBaseURL, baseURL); err != nil {
-		return fmt.Errorf("failed to set backend base URL: %w", err)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?), (?, ?), (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		agentstate.MetadataKeySAKToken, sakToken, agentstate.MetadataKeyBackendBaseURL, baseURL,
+		agentstate.MetadataKeyEnrolledAt, enrolledAt.Format(time.RFC3339Nano)); err != nil {
+		return err
 	}
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, agentstate.MetadataKeyEnrolledAt, enrolledAt.Format(time.RFC3339Nano)); err != nil {
-		return fmt.Errorf("failed to set enrollment time: %w", err)
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	if err := agentstate.UpdateNodePlacementMetadata(ctx, dbRW, metadata.NodeGroup, metadata.ComputeZone); err != nil {
 		return fmt.Errorf("failed to update node placement: %w", err)
@@ -191,9 +207,9 @@ func (f machineInfoCollectorFunc) Collect(ctx context.Context) (*machineinfo.Mac
 	return f(ctx)
 }
 
-func syncInventoryOnce(ctx context.Context, cfg *config.Config) error {
+func syncInventoryOnce(ctx context.Context, cfg *config.Config, auth *backendauth.Manager) error {
 	state := agentstate.NewSQLite()
-	sink := inventorysink.NewBackendSink(state)
+	sink := inventorysink.NewBackendSink(state, auth)
 	allComponents := registry.AllComponentNames()
 
 	if cfg == nil {
