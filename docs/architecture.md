@@ -140,6 +140,13 @@ sync. After a process restart, the agent obtains a new JWT using the stored SAK.
 JWT-to-JWT renewal remains supported for compatibility with the current backend;
 requiring the SAK for every renewal is a separate backend protocol change.
 
+For standalone telemetry without enrollment, the exporter uses its configured
+token or sends without authentication. It checks enrollment before each upload,
+so enrollment and unenrollment take effect without a restart. Explicit standalone
+endpoints are preserved while enrollment metadata temporarily supplies backend
+URLs. Errors reading enrollment stop the upload rather than silently switching
+authentication modes.
+
 When telemetry uses the OTel gateway, the gateway owns its backend JWT; agents do
 not send their JWTs to it. Metrics and logs share the gateway's authentication
 extension. Both signals consume refresh headers on successful initial and retried

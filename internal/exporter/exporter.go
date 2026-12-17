@@ -43,12 +43,15 @@ var _ Exporter = (*healthExporter)(nil)
 
 // healthExporter implements the Exporter interface with improved architecture
 type healthExporter struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	options    *exporterOptions
-	collector  collector.Collector
-	fileWriter writer.FileWriter
-	httpWriter writer.HTTPWriter
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	options                   *exporterOptions
+	collector                 collector.Collector
+	fileWriter                writer.FileWriter
+	httpWriter                writer.HTTPWriter
+	managedHTTPWriter         writer.HTTPWriter
+	configuredMetricsEndpoint string
+	configuredLogsEndpoint    string
 
 	// Last export timestamp for tracking
 	lastExport time.Time
@@ -91,19 +94,22 @@ func New(ctx context.Context, opts ...ExporterOption) (Exporter, error) {
 	var httpWriter writer.HTTPWriter
 	if collectorMode {
 		httpWriter = writer.NewCollectorHTTPWriter(options.httpClient, otlpConverter)
-	} else if options.auth != nil {
-		httpWriter = writer.NewManagedHTTPWriter(options.auth.HTTPClient(options.httpClient), otlpConverter)
 	} else {
 		httpWriter = writer.NewHTTPWriter(options.httpClient, otlpConverter)
 	}
 
 	exporter := &healthExporter{
-		ctx:        cctx,
-		cancel:     cancel,
-		options:    options,
-		collector:  dataCollector,
-		fileWriter: fileWriter,
-		httpWriter: httpWriter,
+		ctx:                       cctx,
+		cancel:                    cancel,
+		options:                   options,
+		collector:                 dataCollector,
+		fileWriter:                fileWriter,
+		httpWriter:                httpWriter,
+		configuredMetricsEndpoint: options.config.MetricsEndpoint,
+		configuredLogsEndpoint:    options.config.LogsEndpoint,
+	}
+	if !collectorMode && options.auth != nil {
+		exporter.managedHTTPWriter = writer.NewManagedHTTPWriter(options.auth.HTTPClient(options.httpClient), otlpConverter)
 	}
 
 	return exporter, nil
@@ -239,19 +245,31 @@ func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.Healt
 	}
 
 	collectorMode := strings.TrimRight(e.options.config.CollectorEndpoint, "/") != ""
-	if e.options.config.AuthToken == "" && !collectorMode && e.options.auth == nil {
+	httpWriter := e.httpWriter
+	managed := false
+	if !collectorMode && e.options.auth != nil {
+		var err error
+		managed, err = e.options.auth.IsEnrolled(ctx)
+		if err != nil {
+			return fmt.Errorf("read telemetry enrollment: %w", err)
+		}
+		if managed {
+			httpWriter = e.managedHTTPWriter
+		}
+	}
+	if e.options.config.AuthToken == "" && !collectorMode && !managed {
 		log.Logger.Warnw("No auth token configured, exporting without authentication")
 	}
 
 	authToken := e.options.config.AuthToken
-	if collectorMode || e.options.auth != nil {
+	if collectorMode || managed {
 		authToken = ""
 	}
-	newToken, sendErr := e.httpWriter.Send(ctx, data, e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint, e.options.config.RetryMaxAttempts, authToken)
+	newToken, sendErr := httpWriter.Send(ctx, data, e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint, e.options.config.RetryMaxAttempts, authToken)
 
 	// Explicit standalone tokens may rotate in memory. Enrolled requests use
 	// the shared manager's transport and never copy JWTs into config or SQLite.
-	if !collectorMode && e.options.auth == nil && newToken != "" {
+	if !collectorMode && !managed && newToken != "" {
 		e.options.config.AuthToken = newToken
 	}
 
@@ -314,6 +332,15 @@ func (e *healthExporter) refreshConfigFromMetadata(ctx context.Context) {
 	} else {
 		metricsEndpoint = e.readValidatedEndpoint(ctx, "metrics_endpoint")
 		logsEndpoint = e.readValidatedEndpoint(ctx, "logs_endpoint")
+	}
+
+	// Restore explicit standalone endpoints when enrollment metadata is absent,
+	// including after unenrollment. Never retain derived backend URLs as fallback.
+	if metricsEndpoint == "" {
+		metricsEndpoint = e.configuredMetricsEndpoint
+	}
+	if logsEndpoint == "" {
+		logsEndpoint = e.configuredLogsEndpoint
 	}
 
 	{

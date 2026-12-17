@@ -919,7 +919,7 @@ func TestRefreshConfigFromMetadata(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("clears endpoints when metadata is empty", func(t *testing.T) {
+	t.Run("preserves configured endpoints when metadata is empty", func(t *testing.T) {
 		tmpDB := setupTestDB(t)
 		defer tmpDB.Close()
 
@@ -948,9 +948,9 @@ func TestRefreshConfigFromMetadata(t *testing.T) {
 		// Refresh config
 		he.refreshConfigFromMetadata(ctx)
 
-		// Verify endpoints were cleared
-		assert.Empty(t, he.options.config.MetricsEndpoint)
-		assert.Empty(t, he.options.config.LogsEndpoint)
+		// Explicit standalone endpoints survive missing enrollment metadata.
+		assert.Equal(t, "https://old-metrics.example.com", he.options.config.MetricsEndpoint)
+		assert.Equal(t, "https://old-logs.example.com", he.options.config.LogsEndpoint)
 
 		// Cleanup
 		err = exporter.Stop()
@@ -984,8 +984,8 @@ func TestRefreshConfigFromMetadata(t *testing.T) {
 		he := exporter.(*healthExporter)
 		he.refreshConfigFromMetadata(ctx)
 
-		assert.Empty(t, he.options.config.MetricsEndpoint)
-		assert.Empty(t, he.options.config.LogsEndpoint)
+		assert.Equal(t, "https://old-metrics.example.com", he.options.config.MetricsEndpoint)
+		assert.Equal(t, "https://old-logs.example.com", he.options.config.LogsEndpoint)
 
 		err = exporter.Stop()
 		require.NoError(t, err)
@@ -1492,4 +1492,93 @@ func TestManagedTelemetryRefreshesSharedMemoryWithoutPersistence(t *testing.T) {
 			require.Empty(t, cfg.AuthToken)
 		})
 	}
+}
+
+func TestTelemetrySwitchesAuthenticationWithEnrollment(t *testing.T) {
+	for _, standaloneToken := range []string{"", "standalone-token"} {
+		t.Run("token="+standaloneToken, func(t *testing.T) {
+			var phase, enrolls, standaloneUploads, managedUploads atomic.Int32
+			backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/agent/enroll":
+					enrolls.Add(1)
+					assert.Equal(t, "Bearer sak", r.Header.Get("Authorization"))
+					_, _ = io.WriteString(w, `{"jwtAssertion":"managed-jwt"}`)
+				case "/api/v1/health/metrics", "/api/v1/health/logs":
+					managedUploads.Add(1)
+					assert.EqualValues(t, 1, phase.Load())
+					assert.Equal(t, "Bearer managed-jwt", r.Header.Get("Authorization"))
+					w.WriteHeader(204)
+				case "/standalone/metrics", "/standalone/logs":
+					standaloneUploads.Add(1)
+					assert.NotEqualValues(t, 1, phase.Load())
+					want := ""
+					if standaloneToken != "" {
+						want = "Bearer " + standaloneToken
+					}
+					assert.Equal(t, want, r.Header.Get("Authorization"))
+					w.WriteHeader(204)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer backend.Close()
+			ctx := context.Background()
+			db := setupTestDB(t)
+			defer db.Close()
+			state := agentstate.NewSQLiteWithDB(db, db)
+			base, err := url.Parse(backend.URL)
+			require.NoError(t, err)
+			auth := backendauth.New(state.GetEnrollment, func(string) (backendclient.Client, error) {
+				return backendclient.NewWithHTTPClient(base, backend.Client()), nil
+			})
+			cfg := &config.HealthExporterConfig{Interval: metav1.Duration{Duration: time.Minute}, Timeout: metav1.Duration{Duration: time.Second}, MetricsEndpoint: backend.URL + "/standalone/metrics", LogsEndpoint: backend.URL + "/standalone/logs", AuthToken: standaloneToken, RetryMaxAttempts: 1}
+			exp, err := New(ctx, WithConfig(cfg), WithAuthentication(auth), WithHTTPClient(backend.Client()), WithDatabaseConnections(db, db), WithMachineID("node"))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, exp.Stop()) }()
+			he := exp.(*healthExporter)
+			data := &collector.HealthData{MachineID: "node", Timestamp: time.Now(), Metrics: []pkgmetrics.Metric{{Name: "test_metric", Value: 42, UnixMilliseconds: time.Now().UnixMilli()}}}
+			// The manager exists, but there is no enrollment or SAK yet.
+			he.refreshConfigFromMetadata(ctx)
+			require.NoError(t, he.exportToHTTP(ctx, data))
+			require.EqualValues(t, 2, standaloneUploads.Load())
+			require.Zero(t, enrolls.Load())
+			require.NoError(t, state.SetBackendBaseURL(ctx, backend.URL))
+			require.NoError(t, state.SetSAK(ctx, "sak"))
+			phase.Store(1)
+			he.refreshConfigFromMetadata(ctx)
+			require.NoError(t, he.exportToHTTP(ctx, data))
+			require.EqualValues(t, 2, managedUploads.Load())
+			require.EqualValues(t, 1, enrolls.Load())
+			require.Equal(t, standaloneToken, cfg.AuthToken)
+			_, err = db.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key IN ('backend_base_url','sak_token','enrolled_at')`)
+			require.NoError(t, err)
+			phase.Store(2)
+			he.refreshConfigFromMetadata(ctx)
+			require.NoError(t, he.exportToHTTP(ctx, data))
+			require.EqualValues(t, 4, standaloneUploads.Load())
+			require.EqualValues(t, 2, managedUploads.Load())
+			require.EqualValues(t, 1, enrolls.Load())
+			var count int
+			require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken).Scan(&count))
+			require.Zero(t, count)
+		})
+	}
+}
+
+func TestTelemetryEnrollmentReadFailureDoesNotFallBack(t *testing.T) {
+	var sends atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sends.Add(1); w.WriteHeader(204) }))
+	defer target.Close()
+	auth := backendauth.New(func(context.Context) (agentstate.Enrollment, error) {
+		return agentstate.Enrollment{}, errors.New("state unavailable")
+	})
+	cfg := &config.HealthExporterConfig{Interval: metav1.Duration{Duration: time.Minute}, Timeout: metav1.Duration{Duration: time.Second}, MetricsEndpoint: target.URL, AuthToken: "standalone-token"}
+	exp, err := New(context.Background(), WithConfig(cfg), WithAuthentication(auth), WithMachineID("node"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, exp.Stop()) }()
+	err = exp.(*healthExporter).exportToHTTP(context.Background(), &collector.HealthData{MachineID: "node"})
+	require.ErrorContains(t, err, "state unavailable")
+	require.Zero(t, sends.Load())
 }

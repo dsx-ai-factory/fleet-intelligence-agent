@@ -148,6 +148,16 @@ func (m *Manager) token(ctx context.Context, s *session, rejected string) (strin
 	return s.jwt, nil
 }
 
+// IsEnrolled checks the current configuration without acquiring a JWT. Errors
+// reading enrollment must not silently downgrade an enrolled request to plain HTTP.
+func (m *Manager) IsEnrolled(ctx context.Context) (bool, error) {
+	_, err := m.getSession(ctx)
+	if errors.Is(err, ErrNotEnrolled) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // GetJWT obtains a JWT on demand, including after restart. Persisted JWTs are
 // never loaded. A changed SAK, endpoint, or enrollment revision starts a session.
 func (m *Manager) GetJWT(ctx context.Context) (string, error) {
