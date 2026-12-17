@@ -86,11 +86,11 @@ func TestCLIEvidenceCollectorExecutionAndParseErrors(t *testing.T) {
 }
 
 func TestBackendNonceProviderErrors(t *testing.T) {
-	_, _, _, err := NewBackendNonceProvider(nil).GetNonce(context.Background(), "node", "jwt")
+	_, _, err := NewBackendNonceProvider(nil).GetNonce(context.Background(), "node", "jwt")
 	require.ErrorContains(t, err, "backend client")
 
 	nilClient := &nilNonceClient{}
-	_, _, _, err = NewBackendNonceProvider(nilClient).GetNonce(context.Background(), "node", "jwt")
+	_, _, err = NewBackendNonceProvider(nilClient).GetNonce(context.Background(), "node", "jwt")
 	require.ErrorContains(t, err, "nil")
 }
 

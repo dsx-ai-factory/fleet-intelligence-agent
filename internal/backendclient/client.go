@@ -48,11 +48,23 @@ type Client interface {
 
 type jwtRefreshKey struct{}
 
-// WithJWTRefresh observes refreshed JWTs on successful backend responses. The
+// WithJWTRefresh observes header and legacy nonce-body JWT refreshes. The
 // handler receives the request's JWT so callers can reject late stale updates.
 // Enrollment responses are excluded: their bearer credential is a service key.
 func WithJWTRefresh(ctx context.Context, handler func(context.Context, string, string) error) context.Context {
 	return context.WithValue(ctx, jwtRefreshKey{}, handler)
+}
+
+func notifyJWTRefresh(ctx context.Context, requestJWT, refreshedJWT string) error {
+	if refreshedJWT == "" || refreshedJWT == requestJWT {
+		return nil
+	}
+	if handler, ok := ctx.Value(jwtRefreshKey{}).(func(context.Context, string, string) error); ok && handler != nil {
+		if err := handler(ctx, requestJWT, refreshedJWT); err != nil {
+			return fmt.Errorf("persist backend JWT refresh: %w", err)
+		}
+	}
+	return nil
 }
 
 type client struct {
@@ -147,6 +159,12 @@ func (c *client) GetNonce(ctx context.Context, agentUUID string, jwt string) (*N
 	if resp.Nonce == "" {
 		return nil, fmt.Errorf("nonce response missing nonce field")
 	}
+	// Legacy nonce responses carry their refresh in JSON. Send it through
+	// the same auth handler as headers; that handler rejects stale updates,
+	// including a body token superseded by this response's header refresh.
+	if err := notifyJWTRefresh(ctx, jwt, resp.JWTAssertion); err != nil {
+		return nil, err
+	}
 	return &resp, nil
 }
 
@@ -200,12 +218,8 @@ func (c *client) doJSON(ctx context.Context, method string, pathElems []string, 
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && pathElems[len(pathElems)-1] != "enroll" {
-		if token := resp.Header.Get("jwt_assertion"); token != "" && token != bearerToken {
-			if handler, ok := ctx.Value(jwtRefreshKey{}).(func(context.Context, string, string) error); ok && handler != nil {
-				if err := handler(ctx, bearerToken, token); err != nil {
-					return fmt.Errorf("persist backend JWT refresh: %w", err)
-				}
-			}
+		if err := notifyJWTRefresh(ctx, bearerToken, resp.Header.Get("jwt_assertion")); err != nil {
+			return err
 		}
 	}
 

@@ -31,10 +31,9 @@ import (
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/validation/outbound"
 )
 
-// JWTProvider retrieves the current backend JWT.
+// JWTProvider reads the current backend JWT. Shared authentication handles updates.
 type JWTProvider interface {
 	GetJWT(ctx context.Context) (string, error)
-	SetJWT(ctx context.Context, value string) error
 }
 
 // Manager coordinates periodic attestation collection into a store.
@@ -167,15 +166,9 @@ func (m *manager) CollectOnce(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	nonce, refreshTS, refreshedJWT, err := m.nonceProvider.GetNonce(ctx, agentUUID, jwt)
+	nonce, refreshTS, err := m.nonceProvider.GetNonce(ctx, agentUUID, jwt)
 	if err != nil {
 		return nil, err
-	}
-	if refreshedJWT != "" && refreshedJWT != jwt {
-		if err := m.jwtProvider.SetJWT(ctx, refreshedJWT); err != nil {
-			return nil, err
-		}
-		jwt = refreshedJWT
 	}
 	sdkResp, err := m.collector.Collect(ctx, nonce)
 	collectErr := err
@@ -306,13 +299,6 @@ func (p *stateJWTProvider) GetJWT(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("%w: jwt not available in agent state", ErrNotEnrolled)
 	}
 	return value, nil
-}
-
-func (p *stateJWTProvider) SetJWT(ctx context.Context, value string) error {
-	if p.state == nil {
-		return fmt.Errorf("jwt provider requires agent state")
-	}
-	return p.state.SetJWT(ctx, value)
 }
 
 // NewStateAgentUUIDProvider returns an agent UUID provider backed by persisted agent state.

@@ -48,11 +48,10 @@ func TestBackendNonceProvider(t *testing.T) {
 	}
 	provider := NewBackendNonceProvider(client)
 
-	nonce, ts, jwt, err := provider.GetNonce(context.Background(), "node-1", "jwt-token")
+	nonce, ts, err := provider.GetNonce(context.Background(), "node-1", "jwt-token")
 	require.NoError(t, err)
 	require.Equal(t, "abc123", nonce)
 	require.Equal(t, refreshTS, ts)
-	require.Equal(t, "new-jwt", jwt)
 	require.Equal(t, "node-1", client.gotAgentUUID)
 	require.Equal(t, "jwt-token", client.gotJWT)
 }

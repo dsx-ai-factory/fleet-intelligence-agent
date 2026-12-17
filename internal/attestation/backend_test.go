@@ -155,10 +155,10 @@ func TestAttestationBackendRecoversJWTWithoutInventory(t *testing.T) {
 			client.submitFn = check
 			newBackendClient = func(string) (backendclient.Client, error) { return client, nil }
 			if operation == "nonce" {
-				nonce, _, jwt, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "expired")
+				nonce, _, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "expired")
 				require.NoError(t, err)
 				require.Equal(t, "nonce", nonce)
-				require.Equal(t, "fresh", jwt)
+				require.Equal(t, "fresh", state.jwt)
 			} else {
 				require.NoError(t, NewStateBackendSubmitter(state).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "expired"))
 			}
@@ -248,18 +248,17 @@ func TestStateProvidersAndSubmitter(t *testing.T) {
 	jwt, err := jwtProvider.GetJWT(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "jwt-token", jwt)
-	require.NoError(t, jwtProvider.SetJWT(context.Background(), "updated"))
+	require.NoError(t, state.SetJWT(context.Background(), "updated"))
 	require.Equal(t, "updated", state.setJWT)
 
 	agentUUID, err := NewStateAgentUUIDProvider(state)(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "node-1", agentUUID)
 
-	nonce, ts, refreshedJWT, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "jwt-token")
+	nonce, ts, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "jwt-token")
 	require.NoError(t, err)
 	require.Equal(t, "abc123", nonce)
 	require.Equal(t, time.Unix(10, 0).UTC(), ts)
-	require.Equal(t, "new-jwt", refreshedJWT)
 
 	result := &Result{
 		AgentUUID: "node-1",
@@ -297,7 +296,7 @@ func TestStateProvidersPropagateBackendClientConstructionErrors(t *testing.T) {
 	}
 	state := &stubState{baseURL: "https://backend.example.com", baseOK: true}
 
-	_, _, _, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "jwt-token")
+	_, _, err := NewStateNonceProvider(state).GetNonce(context.Background(), "node-1", "jwt-token")
 	require.ErrorContains(t, err, "construct failed")
 
 	err = NewStateBackendSubmitter(state).Submit(context.Background(), &Result{AgentUUID: "node-1"}, "jwt-token")
@@ -327,6 +326,8 @@ func TestManagerPreservesNonceRefresh(t *testing.T) {
 		{name: "shared JWT and header", shared: true, header: "header-jwt", want: "header-jwt"},
 		{name: "header takes precedence over body", recover: true, header: "header-jwt", body: "older-body-jwt", want: "header-jwt"},
 		{name: "legacy body", body: "body-jwt", want: "body-jwt"},
+		{name: "legacy body after recovery", recover: true, body: "body-jwt", want: "body-jwt"},
+		{name: "legacy body after shared update", shared: true, body: "body-jwt", want: "body-jwt"},
 		{name: "re-enrollment without header", recover: true, want: "recovered-jwt"},
 		{name: "shared JWT without header", shared: true, want: "shared-jwt"},
 	} {

@@ -120,7 +120,10 @@ Before a request, the agent uses the current JWT from shared state. If the backe
 returns HTTP `401`, the agent obtains a new JWT from `/v1/agent/enroll` using its
 stored service key, persists it, and retries the request once. Other HTTP errors,
 including `403`, do not trigger re-enrollment. The existing nonce response's
-`jwtAssertion` JSON field remains supported.
+`jwtAssertion` JSON field uses the same shared refresh handler as response
+headers. Once a header or another request has updated the stored JWT, an older
+nonce-body token cannot replace it. The attestation manager receives only the
+nonce and its timestamp; JWT persistence belongs to shared authentication handling.
 
 Direct telemetry export handles refresh headers and re-enrollment for both
 metrics and logs, including uploads that contain only logs. A JWT obtained while

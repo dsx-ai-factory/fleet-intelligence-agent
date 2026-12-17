@@ -468,3 +468,35 @@ func TestEnrollmentDoesNotInvokeJWTRefreshHandler(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "enrolled-jwt", token)
 }
+
+func TestNonceBodyJWTUsesSharedRefreshHandler(t *testing.T) {
+	for _, failPersistence := range []bool{false, true} {
+		t.Run(fmt.Sprintf("persistence failure=%t", failPersistence), func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"nonce":"nonce","jwtAssertion":"body-jwt"}`))
+			}))
+			defer server.Close()
+			sentinel := errors.New("cannot persist credentials")
+			calls := 0
+			ctx := WithJWTRefresh(context.Background(), func(_ context.Context, used, fresh string) error {
+				calls++
+				require.Equal(t, "request-jwt", used)
+				require.Equal(t, "body-jwt", fresh)
+				if failPersistence {
+					return sentinel
+				}
+				return nil
+			})
+			c := NewWithHTTPClient(mustParseURL(t, server.URL), server.Client())
+			resp, err := c.GetNonce(ctx, "node", "request-jwt")
+			if failPersistence {
+				require.ErrorIs(t, err, sentinel)
+				require.Nil(t, resp)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "nonce", resp.Nonce)
+			}
+			require.Equal(t, 1, calls)
+		})
+	}
+}

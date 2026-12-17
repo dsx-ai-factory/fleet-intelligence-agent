@@ -37,16 +37,16 @@ func NewBackendNonceProvider(client NonceBackendClient) NonceProvider {
 	return &backendNonceProvider{client: client}
 }
 
-func (p *backendNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string) (string, time.Time, string, error) {
+func (p *backendNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string) (string, time.Time, error) {
 	if p.client == nil {
-		return "", time.Time{}, "", fmt.Errorf("nonce provider requires backend client")
+		return "", time.Time{}, fmt.Errorf("nonce provider requires backend client")
 	}
 	resp, err := p.client.GetNonce(ctx, agentUUID, jwt)
 	if err != nil {
-		return "", time.Time{}, "", err
+		return "", time.Time{}, err
 	}
 	if resp == nil {
-		return "", time.Time{}, "", fmt.Errorf("nonce response is nil")
+		return "", time.Time{}, fmt.Errorf("nonce response is nil")
 	}
-	return resp.Nonce, resp.NonceRefreshTimestamp, resp.JWTAssertion, nil
+	return resp.Nonce, resp.NonceRefreshTimestamp, nil
 }

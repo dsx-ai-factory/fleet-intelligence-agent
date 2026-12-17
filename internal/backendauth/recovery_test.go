@@ -224,3 +224,20 @@ func TestJWTRefreshPropagatesStateErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLateNonceBodyDoesNotOverwriteSharedJWT(t *testing.T) {
+	state := &testState{jwt: "newer-jwt"}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"nonce":"nonce","jwtAssertion":"late-body-jwt"}`))
+	}))
+	defer server.Close()
+	baseURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	client := backendclient.NewWithHTTPClient(baseURL, server.Client())
+	ctx := WithJWTRefresh(context.Background(), state)
+	_, err = client.GetNonce(ctx, "node", "older-request-jwt")
+	require.NoError(t, err)
+	jwt, _, err := state.GetJWT(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "newer-jwt", jwt)
+}

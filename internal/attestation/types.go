@@ -51,9 +51,9 @@ type EvidenceItem struct {
 	Version       string `json:"version"`
 }
 
-// NonceProvider retrieves a backend nonce for the reporting agent.
+// NonceProvider retrieves a nonce and timestamp. Shared authentication handles JWT updates.
 type NonceProvider interface {
-	GetNonce(ctx context.Context, agentUUID, jwt string) (nonce string, refreshTS time.Time, refreshedJWT string, err error)
+	GetNonce(ctx context.Context, agentUUID, jwt string) (nonce string, refreshTS time.Time, err error)
 }
 
 // EvidenceCollector collects attestation evidence from local tooling.

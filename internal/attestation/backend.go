@@ -88,38 +88,20 @@ func NewStateNonceProvider(state agentstate.State) NonceProvider {
 	return &stateNonceProvider{factory: &stateBackendClientFactory{state: state}}
 }
 
-func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, callerJWT string) (string, time.Time, string, error) {
+func (p *stateNonceProvider) GetNonce(ctx context.Context, agentUUID, jwt string) (string, time.Time, error) {
 	client, err := p.factory.client(ctx)
 	if err != nil {
-		return "", time.Time{}, "", err
+		return "", time.Time{}, err
 	}
 	ctx = backendauth.WithJWTRefresh(ctx, p.factory.state)
-	var nonce, nonceBodyJWT string
+	var nonce string
 	var ts time.Time
-	nonceRequestJWT, err := backendauth.Retry(ctx, p.factory.state, client, callerJWT, func(requestJWT string) error {
+	_, err = backendauth.Retry(ctx, p.factory.state, client, jwt, func(token string) error {
 		var requestErr error
-		nonce, ts, nonceBodyJWT, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, requestJWT)
+		nonce, ts, requestErr = NewBackendNonceProvider(client).GetNonce(ctx, agentUUID, token)
 		return requestErr
 	})
-	if err != nil {
-		return "", time.Time{}, "", err
-	}
-	// Prefer a JWT already persisted by a header refresh or another workflow.
-	// Returning an older request/body JWT would make the manager overwrite it.
-	persistedJWT, ok, err := p.factory.state.GetJWT(ctx)
-	if err != nil {
-		return "", time.Time{}, "", err
-	}
-	if ok && persistedJWT != "" && persistedJWT != nonceRequestJWT {
-		return nonce, ts, persistedJWT, nil
-	}
-	if nonceBodyJWT != "" {
-		return nonce, ts, nonceBodyJWT, nil
-	}
-	if nonceRequestJWT != callerJWT {
-		return nonce, ts, nonceRequestJWT, nil
-	}
-	return nonce, ts, "", nil
+	return nonce, ts, err
 }
 
 type stateSubmitter struct {
