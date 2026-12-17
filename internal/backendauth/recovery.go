@@ -127,18 +127,24 @@ func (m *Manager) token(ctx context.Context, s *session, rejected string) (strin
 		return "", fmt.Errorf("create backend client: %w", err)
 	}
 	jwt, err := client.Enroll(ctx, s.enrollment.SAK)
+	// Cancellation takes precedence over using a concurrent response or replay.
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A successful in-flight response may already have supplied a usable JWT,
+	// even if this SAK exchange failed or returned an empty token.
+	if s.jwt != "" && s.jwt != rejected {
+		return s.jwt, nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("acquire agent JWT: %w", err)
 	}
 	if jwt == "" {
 		return "", errors.New("enrollment returned an empty JWT")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// A successful response may have refreshed the token during enrollment.
-	if s.jwt == "" || s.jwt == rejected {
-		s.jwt = jwt
-	}
+	s.jwt = jwt
 	return s.jwt, nil
 }
 
@@ -179,6 +185,9 @@ func (m *Manager) Request(ctx context.Context, request func(context.Context, bac
 		return err
 	}
 	for attempt := 0; ; attempt++ {
+		if err := m.checkSession(ctx, s); err != nil {
+			return err
+		}
 		client, err := m.factory(s.enrollment.BaseURL)
 		if err != nil {
 			return fmt.Errorf("create backend client: %w", err)
@@ -207,4 +216,20 @@ func (m *Manager) Request(ctx context.Context, request func(context.Context, bac
 			return err
 		}
 	}
+}
+
+// checkSession revalidates enrollment after token acquisition, which may block.
+// This does not cancel requests that are already in flight when enrollment changes.
+func (m *Manager) checkSession(ctx context.Context, expected *session) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := m.getSession(ctx)
+	if err != nil {
+		return err
+	}
+	if current != expected {
+		return errEnrollmentChanged
+	}
+	return nil
 }

@@ -530,3 +530,29 @@ func TestStoreConfigInMetadataSecuresFreshStateFile(t *testing.T) {
 		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	}
 }
+
+func TestEnrollmentCancellationAfterCommitIsNonfatal(t *testing.T) {
+	originalFactory, originalEnsure, originalStore, originalSync := newBackendClient, ensureAgentUUID, storeEnrollmentConfig, syncInventoryAfterEnroll
+	t.Cleanup(func() {
+		newBackendClient = originalFactory
+		ensureAgentUUID = originalEnsure
+		storeEnrollmentConfig = originalStore
+		syncInventoryAfterEnroll = originalSync
+	})
+	newBackendClient = func(string) (backendclient.Client, error) { return &fakeBackendClient{enrollJWT: "initial"}, nil }
+	ensureAgentUUID = func(context.Context, agentidentity.State) (string, error) { return "node", nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	committed := false
+	storeEnrollmentConfig = func(context.Context, string, string, time.Time, EnrollMetadata) error {
+		committed = true
+		cancel()
+		return nil
+	}
+	syncInventoryAfterEnroll = func(context.Context, *config.Config, *backendauth.Manager) error {
+		t.Error("canceled optional sync should not run")
+		return nil
+	}
+	require.NoError(t, Enroll(ctx, "https://backend.example.com", "sak"))
+	require.True(t, committed)
+}

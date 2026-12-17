@@ -17,7 +17,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -28,7 +32,12 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/attestation"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory"
+	inventorysink "github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory/sink"
 )
 
 // TestGetHealthCheckInterval tests the getHealthCheckInterval function.
@@ -770,4 +779,61 @@ func TestHealthzHandler(t *testing.T) {
 	handler := s.healthz()
 
 	assert.NotNil(t, handler)
+}
+
+func TestBackendWorkflowsUseConfiguredStateDatabase(t *testing.T) {
+	ctx := context.Background()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/agent/enroll":
+			assert.Equal(t, "Bearer configured-sak", r.Header.Get("Authorization"))
+			_, _ = io.WriteString(w, `{"jwtAssertion":"configured-jwt"}`)
+		case "/v1/agent/nodes/configured-node":
+			assert.Equal(t, "Bearer configured-jwt", r.Header.Get("Authorization"))
+			var req backendclient.NodeUpsertRequest
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			assert.Equal(t, "configured-group", req.NodeGroup)
+			assert.Equal(t, "configured-zone", req.ComputeZone)
+			_, _ = io.WriteString(w, `{"nodeGroup":"resolved-group","computeZone":"resolved-zone"}`)
+		case "/v1/agent/nodes/configured-node/nonce":
+			assert.Equal(t, "Bearer configured-jwt", r.Header.Get("Authorization"))
+			_, _ = io.WriteString(w, `{"nonce":"nonce"}`)
+		case "/v1/agent/nodes/configured-node/attestation":
+			assert.Equal(t, "Bearer configured-jwt", r.Header.Get("Authorization"))
+			w.WriteHeader(204)
+		default:
+			t.Errorf("unexpected backend path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+	cfg := &config.Config{State: filepath.Join(t.TempDir(), "custom.state")}
+	dbRW, dbRO, err := initializeDatabases(ctx, cfg)
+	require.NoError(t, err)
+	defer dbRW.Close()
+	defer dbRO.Close()
+	s := &Server{dbRW: dbRW, dbRO: dbRO}
+	s.initializeBackendAuth()
+	require.NoError(t, s.state.SetBackendBaseURL(ctx, backend.URL))
+	require.NoError(t, s.state.SetSAK(ctx, "configured-sak"))
+	require.NoError(t, s.state.SetAgentUUID(ctx, "configured-node"))
+	require.NoError(t, s.state.SetNodePlacement(ctx, "configured-group", "configured-zone"))
+	require.NoError(t, inventorysink.NewBackendSink(s.state, s.auth).Export(ctx, &inventory.Snapshot{Hostname: "host"}))
+	group, _, zone, _, err := s.state.GetNodePlacement(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "resolved-group", group)
+	require.Equal(t, "resolved-zone", zone)
+	uuid, err := attestation.NewStateAgentUUIDProvider(s.state)(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "configured-node", uuid)
+	nonce, _, err := attestation.NewStateNonceProvider(s.auth).GetNonce(ctx, uuid, "")
+	require.NoError(t, err)
+	require.Equal(t, "nonce", nonce)
+	require.NoError(t, attestation.NewStateBackendSubmitter(s.state, s.auth).Submit(ctx, &attestation.Result{}, ""))
+	// Methods borrow the server's handles; none may close them.
+	require.NoError(t, dbRW.PingContext(ctx))
+	require.NoError(t, dbRO.PingContext(ctx))
+	enrollment, err := agentstate.ReadEnrollment(ctx, dbRO)
+	require.NoError(t, err)
+	require.Equal(t, "configured-sak", enrollment.SAK)
 }

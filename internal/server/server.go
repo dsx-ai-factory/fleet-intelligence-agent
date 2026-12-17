@@ -69,6 +69,7 @@ import (
 // Server is a simplified health metrics exporter server
 type Server struct {
 	auth        *backendauth.Manager
+	state       agentstate.State
 	auditLogger log.AuditLogger
 	dbRW        *sql.DB
 	dbRO        *sql.DB
@@ -422,9 +423,7 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *config.Config
 	promRecorder := pkgmetricsrecorder.NewPrometheusRecorder(ctx, 15*time.Minute, dbRO)
 	promRecorder.Start()
 
-	s.auth = backendauth.New(func(ctx context.Context) (agentstate.Enrollment, error) {
-		return agentstate.ReadEnrollment(ctx, dbRO)
-	})
+	s.initializeBackendAuth()
 	s.startInventoryLoop(loopCtx, config, dcgmInstance)
 	s.startAttestationLoop(loopCtx, config)
 
@@ -496,7 +495,7 @@ func (s *Server) startInventoryLoop(
 			AttestationIntervalSeconds:  attestationIntervalSeconds,
 		},
 	)
-	sink := inventorysink.NewBackendSink(agentstate.NewSQLite(), s.auth)
+	sink := inventorysink.NewBackendSink(s.state, s.auth)
 	manager := inventory.NewManager(source, sink, inventory.InventoryConfig{
 		Interval:      interval,
 		RetryInterval: inventory.DefaultRetryInterval,
@@ -526,7 +525,7 @@ func (s *Server) startAttestationLoop(ctx context.Context, cfg *config.Config) {
 		"timeout", timeout,
 		"startup_jitter", attestation.DefaultStartupJitter)
 
-	state := agentstate.NewSQLite()
+	state := s.state
 	manager := attestation.NewManager(
 		attestation.NewStateAgentUUIDProvider(state),
 		s.auth,
@@ -778,4 +777,9 @@ func (s *Server) healthz() gin.HandlerFunc {
 			"version": "v1",
 		})
 	}
+}
+
+func (s *Server) initializeBackendAuth() {
+	s.state = agentstate.NewSQLiteWithDB(s.dbRW, s.dbRO)
+	s.auth = backendauth.New(s.state.GetEnrollment)
 }

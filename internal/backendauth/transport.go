@@ -17,9 +17,9 @@ package backendauth
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // HTTPClient authenticates direct telemetry using the same manager as the API
@@ -58,7 +58,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	origin, err := url.Parse(s.enrollment.BaseURL)
-	if err != nil || req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
+	if err != nil || !sameOrigin(req.URL, origin) {
 		return nil, fmt.Errorf("telemetry endpoint must match the enrolled backend origin")
 	}
 	jwt, err := t.manager.token(req.Context(), s, "")
@@ -66,6 +66,9 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	for attempt := 0; ; attempt++ {
+		if err := t.manager.checkSession(req.Context(), s); err != nil {
+			return nil, err
+		}
 		outbound := req.Clone(req.Context())
 		outbound.Header.Set("Authorization", "Bearer "+jwt)
 		delegated = true
@@ -79,7 +82,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if response.StatusCode != http.StatusUnauthorized || attempt == 1 {
 			return response, nil
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		// A byte limit cannot bound a stalled body. Close before recovering.
 		_ = response.Body.Close()
 		current, err := t.manager.getSession(req.Context())
 		if err != nil {
@@ -98,9 +101,26 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req = req.Clone(req.Context())
 		if req.GetBody != nil {
 			req.Body, err = req.GetBody()
+			delegated = false
 			if err != nil {
 				return nil, fmt.Errorf("replay telemetry request: %w", err)
 			}
 		}
 	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && effectivePort(a) == effectivePort(b)
+}
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
 }

@@ -84,9 +84,7 @@ func EnrollWithConfigAndMetadata(ctx context.Context, baseEndpoint, sakToken str
 		return fmt.Errorf("failed to initialize agent UUID: %w", err)
 	}
 	enrolledAt := time.Now().UTC()
-	if err := storeEnrollmentConfig(ctx, baseURL.String(), sakToken, enrolledAt, normalizedEnrollMetadata(metadata)); err != nil {
-		return fmt.Errorf("failed to store configuration: %w", err)
-	}
+
 	// The enrollment command uses its freshly validated configuration for this
 	// one sync. The daemon reads persisted enrollment on every operation.
 	auth := backendauth.New(func(context.Context) (agentstate.Enrollment, error) {
@@ -94,6 +92,9 @@ func EnrollWithConfigAndMetadata(ctx context.Context, baseEndpoint, sakToken str
 	}, newBackendClient)
 	if err := auth.Seed(ctx, jwtToken); err != nil {
 		return err
+	}
+	if err := storeEnrollmentConfig(ctx, baseURL.String(), sakToken, enrolledAt, normalizedEnrollMetadata(metadata)); err != nil {
+		return fmt.Errorf("failed to store configuration: %w", err)
 	}
 	syncCtx, cancel := context.WithTimeout(ctx, postEnrollInventorySyncTimeout)
 	defer cancel()

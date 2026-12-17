@@ -1428,7 +1428,20 @@ func TestManagedTelemetryRefreshesSharedMemoryWithoutPersistence(t *testing.T) {
 					_, _ = io.WriteString(w, `{"jwtAssertion":"B"}`)
 					return
 				}
-				uploads.Add(1)
+				upload := uploads.Add(1)
+				expectedPath, expectedJWT := "/v1/metrics", "A"
+				if logsOnly {
+					expectedPath = "/v1/logs"
+				}
+				if upload == 2 {
+					expectedJWT = "B"
+				}
+				if upload == 3 {
+					expectedPath = "/v1/logs"
+					expectedJWT = "C"
+				}
+				assert.Equal(t, expectedPath, r.URL.Path)
+				assert.Equal(t, "Bearer "+expectedJWT, r.Header.Get("Authorization"))
 				switch r.Header.Get("Authorization") {
 				case "Bearer A":
 					w.Header().Set("jwt_assertion", "untrusted-error-token")

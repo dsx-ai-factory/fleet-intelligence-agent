@@ -33,6 +33,7 @@ import (
 
 type sqliteState struct {
 	stateFileFn func() (string, error)
+	dbRW, dbRO  *sql.DB
 }
 
 // NewSQLite returns a State backed by the agent sqlite metadata database.
@@ -40,12 +41,32 @@ func NewSQLite() State {
 	return &sqliteState{stateFileFn: config.DefaultStateFile}
 }
 
+// NewSQLiteWithDB binds all persisted state to the server's configured database.
+// The caller owns connection lifetime and file permissions; methods do not close it.
+func NewSQLiteWithDB(dbRW, dbRO *sql.DB) State { return &sqliteState{dbRW: dbRW, dbRO: dbRO} }
+
+func (s *sqliteState) close(db *sql.DB) {
+	if s.stateFileFn != nil {
+		_ = db.Close()
+	}
+}
+func (s *sqliteState) securePermissions() error {
+	if s.stateFileFn == nil {
+		return nil
+	}
+	path, err := s.stateFileFn()
+	if err != nil {
+		return err
+	}
+	return config.SecureStateFilePermissions(path)
+}
+
 func (s *sqliteState) GetBackendBaseURL(ctx context.Context) (string, bool, error) {
 	db, err := s.openReadOnly()
 	if err != nil {
 		return "", false, err
 	}
-	defer db.Close()
+	defer s.close(db)
 
 	value, err := pkgmetadata.ReadMetadata(ctx, db, MetadataKeyBackendBaseURL)
 	switch {
@@ -93,7 +114,7 @@ func (s *sqliteState) GetEnrollment(ctx context.Context) (Enrollment, error) {
 	if err != nil {
 		return Enrollment{}, err
 	}
-	defer db.Close()
+	defer s.close(db)
 	return ReadEnrollment(ctx, db)
 }
 
@@ -156,12 +177,10 @@ func (s *sqliteState) GetOrCreateAgentUUID(ctx context.Context, create func() (s
 	if err != nil {
 		return "", false, err
 	}
-	defer db.Close()
+	defer s.close(db)
 
-	if stateFile, err := s.stateFileFn(); err == nil {
-		if err := config.SecureStateFilePermissions(stateFile); err != nil {
-			return "", false, fmt.Errorf("secure state file permissions: %w", err)
-		}
+	if err := s.securePermissions(); err != nil {
+		return "", false, fmt.Errorf("secure state file permissions: %w", err)
 	}
 	if err := pkgmetadata.CreateTableMetadata(ctx, db); err != nil {
 		return "", false, fmt.Errorf("create metadata table: %w", err)
@@ -251,7 +270,7 @@ func (s *sqliteState) GetNodePlacement(ctx context.Context) (string, bool, strin
 	if err != nil {
 		return "", false, "", false, err
 	}
-	defer db.Close()
+	defer s.close(db)
 
 	return ReadNodePlacementMetadata(ctx, db)
 }
@@ -289,12 +308,10 @@ func (s *sqliteState) SetNodePlacement(ctx context.Context, nodeGroup, computeZo
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer s.close(db)
 
-	if stateFile, err := s.stateFileFn(); err == nil {
-		if err := config.SecureStateFilePermissions(stateFile); err != nil {
-			return fmt.Errorf("secure state file permissions: %w", err)
-		}
+	if err := s.securePermissions(); err != nil {
+		return fmt.Errorf("secure state file permissions: %w", err)
 	}
 	if err := pkgmetadata.CreateTableMetadata(ctx, db); err != nil {
 		return fmt.Errorf("create metadata table: %w", err)
@@ -359,7 +376,7 @@ func (s *sqliteState) getMetadata(ctx context.Context, key string) (string, bool
 	if err != nil {
 		return "", false, err
 	}
-	defer db.Close()
+	defer s.close(db)
 
 	value, err := pkgmetadata.ReadMetadata(ctx, db, key)
 	if err != nil {
@@ -379,12 +396,10 @@ func (s *sqliteState) setMetadata(ctx context.Context, key, value string) error 
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer s.close(db)
 
-	if stateFile, err := s.stateFileFn(); err == nil {
-		if err := config.SecureStateFilePermissions(stateFile); err != nil {
-			return fmt.Errorf("secure state file permissions: %w", err)
-		}
+	if err := s.securePermissions(); err != nil {
+		return fmt.Errorf("secure state file permissions: %w", err)
 	}
 	if err := pkgmetadata.CreateTableMetadata(ctx, db); err != nil {
 		return fmt.Errorf("create metadata table: %w", err)
@@ -396,6 +411,12 @@ func (s *sqliteState) setMetadata(ctx context.Context, key, value string) error 
 }
 
 func (s *sqliteState) openReadOnly() (*sql.DB, error) {
+	if s.stateFileFn == nil {
+		if s.dbRO == nil {
+			return nil, errors.New("state read-only database is required")
+		}
+		return s.dbRO, nil
+	}
 	stateFile, err := s.stateFileFn()
 	if err != nil {
 		return nil, fmt.Errorf("get state file path: %w", err)
@@ -417,6 +438,12 @@ func isMetadataAbsentErr(err error) bool {
 }
 
 func (s *sqliteState) openReadWrite() (*sql.DB, error) {
+	if s.stateFileFn == nil {
+		if s.dbRW == nil {
+			return nil, errors.New("state read-write database is required")
+		}
+		return s.dbRW, nil
+	}
 	stateFile, err := s.stateFileFn()
 	if err != nil {
 		return nil, fmt.Errorf("get state file path: %w", err)
