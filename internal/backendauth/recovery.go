@@ -48,7 +48,7 @@ type session struct {
 	enrollment agentstate.Enrollment
 	mu         sync.Mutex
 	jwt        string
-	refresh    chan struct{}
+	exchange   *tokenExchange
 }
 
 func New(source EnrollmentSource, factories ...ClientFactory) *Manager {
@@ -85,7 +85,7 @@ func (m *Manager) getSession(ctx context.Context) (*session, error) {
 	}
 	enrollment.BaseURL = strings.TrimRight(baseURL, "/")
 	if m.active == nil || m.active.enrollment != enrollment {
-		m.active = &session{enrollment: enrollment, refresh: make(chan struct{}, 1)}
+		m.active = &session{enrollment: enrollment}
 	}
 	return m.active, nil
 }
@@ -107,21 +107,90 @@ func (s *session) observe(requestJWT, refreshedJWT string) {
 	}
 }
 
-// token coalesces initial acquisition and recovery. Waiting requests reuse a
-// token another request already obtained instead of enrolling independently.
+// tokenExchange holds one in-flight result, including failures. Existing
+// waiters keep this result after completion; a later caller may start a new one.
+type tokenExchange struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	rejected string
+	jwt      string
+	err      error
+}
+
+// token coalesces initial acquisition and recovery, including failed exchanges.
+// Each caller can cancel its own wait. The exchange is canceled only when all
+// callers leave, so one workflow's timeout does not cancel another's recovery.
 func (m *Manager) token(ctx context.Context, s *session, rejected string) (string, error) {
-	if token := s.currentJWT(); token != "" && token != rejected {
-		return token, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		s.mu.Lock()
+		if s.jwt != "" && s.jwt != rejected {
+			jwt := s.jwt
+			s.mu.Unlock()
+			return jwt, nil
+		}
+		flight := s.exchange
+		if flight == nil {
+			exchangeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+			flight = &tokenExchange{done: make(chan struct{}), cancel: cancel, rejected: rejected}
+			s.exchange = flight
+			go m.runExchange(exchangeCtx, s, flight)
+		}
+		flight.waiters++
+		s.mu.Unlock()
+		jwt, err := m.waitForExchange(ctx, s, flight, rejected)
+		// A recovery for A can finish by adopting B while this caller already knows
+		// B was rejected. In that case it needs a separate recovery for B.
+		if err == nil && jwt == rejected && flight.rejected != rejected {
+			continue
+		}
+		return jwt, err
 	}
+}
+
+func (m *Manager) waitForExchange(ctx context.Context, s *session, flight *tokenExchange, rejected string) (string, error) {
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		flight.waiters--
+		if flight.waiters == 0 && s.exchange == flight {
+			s.exchange = nil
+			flight.cancel()
+		}
+	}()
 	select {
-	case s.refresh <- struct{}{}:
 	case <-ctx.Done():
 		return "", ctx.Err()
+	case <-flight.done:
 	}
-	defer func() { <-s.refresh }()
-	if token := s.currentJWT(); token != "" && token != rejected {
-		return token, nil
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A response may have supplied a usable token even after the exchange failed.
+	if s.jwt != "" && s.jwt != rejected {
+		return s.jwt, nil
+	}
+	return flight.jwt, flight.err
+}
+
+func (m *Manager) runExchange(ctx context.Context, s *session, flight *tokenExchange) {
+	defer flight.cancel()
+	jwt, err := m.acquireToken(ctx, s, flight.rejected)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	flight.jwt, flight.err = jwt, err
+	if s.exchange == flight {
+		s.exchange = nil
+	}
+	close(flight.done)
+}
+
+func (m *Manager) acquireToken(ctx context.Context, s *session, rejected string) (string, error) {
 	client, err := m.factory(s.enrollment.BaseURL)
 	if err != nil {
 		return "", fmt.Errorf("create backend client: %w", err)
@@ -215,16 +284,10 @@ func (m *Manager) Request(ctx context.Context, request func(context.Context, bac
 		if attempt == 1 || !errors.As(err, &status) || status.StatusCode != http.StatusUnauthorized {
 			return err
 		}
-		current, sessionErr := m.getSession(ctx)
-		if sessionErr != nil {
-			return sessionErr
+		if err := m.checkSession(ctx, s); err != nil {
+			return err
 		}
-		rejected := jwt
-		if current != s {
-			rejected = ""
-			s = current
-		}
-		jwt, err = m.token(ctx, s, rejected)
+		jwt, err = m.token(ctx, s, jwt)
 		if err != nil {
 			return err
 		}

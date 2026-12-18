@@ -128,7 +128,11 @@ refresh. JWTs are never copied back into SQLite.
 
 On HTTP `401`, the manager reuses a concurrently refreshed token or exchanges
 the SAK and retries once. Concurrent acquisition and recovery share the same
-exchange. Other HTTP errors, including `403`, do not trigger re-enrollment.
+exchange, including its error. Existing waiters receive that result; a later
+independent call may retry. Each caller may cancel its own wait, and the exchange
+is canceled when no callers remain. A 401 replay stays within the original
+enrollment; if enrollment changes, the workflow returns an error so a later run
+can rebuild its payload. Other HTTP errors, including `403`, do not trigger re-enrollment.
 The recovered JWT stays in memory even if the replay fails or is canceled.
 Metrics and logs use the same manager, so a refresh from one signal is available
 to the next signal and to API workflows immediately.

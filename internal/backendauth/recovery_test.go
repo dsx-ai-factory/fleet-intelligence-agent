@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -426,4 +427,193 @@ func TestEnrollmentChangeDuringRecoveryPreventsReplay(t *testing.T) {
 			require.EqualValues(t, 1, calls.Load())
 		})
 	}
+}
+
+func TestEnrollmentChangeBefore401PreventsReplay(t *testing.T) {
+	for _, change := range []string{"endpoint", "SAK", "revision"} {
+		t.Run(change, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var mu sync.Mutex
+			enrollment := agentstate.Enrollment{BaseURL: "https://backend-a.example.com", SAK: "sak-a", Revision: "one"}
+			var enrolls, calls atomic.Int32
+			m := New(func(context.Context) (agentstate.Enrollment, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return enrollment, nil
+			}, func(string) (backendclient.Client, error) {
+				return &testClient{enroll: func(context.Context, string) (string, error) { enrolls.Add(1); return "B", nil }}, nil
+			})
+			require.NoError(t, m.Seed(context.Background(), "A"))
+			done := make(chan error, 1)
+			go func() {
+				done <- m.Request(context.Background(), func(_ context.Context, _ backendclient.Client, jwt string) error {
+					calls.Add(1)
+					assert.Equal(t, "A", jwt)
+					if calls.Load() == 1 {
+						close(entered)
+						<-release
+					}
+					return &backendclient.HTTPStatusError{StatusCode: 401}
+				})
+			}()
+			<-entered
+			mu.Lock()
+			switch change {
+			case "endpoint":
+				enrollment.BaseURL = "https://backend-b.example.com"
+			case "SAK":
+				enrollment.SAK = "sak-b"
+			case "revision":
+				enrollment.Revision = "two"
+			}
+			mu.Unlock()
+			close(release)
+			require.ErrorIs(t, <-done, errEnrollmentChanged)
+			require.EqualValues(t, 1, calls.Load())
+			require.Zero(t, enrolls.Load())
+			// A later workflow may acquire credentials for the new enrollment, but the
+			// original callback and its already-prepared payload must never be replayed.
+			require.NoError(t, m.Request(context.Background(), func(_ context.Context, _ backendclient.Client, jwt string) error {
+				assert.Equal(t, "B", jwt)
+				return nil
+			}))
+			require.EqualValues(t, 1, enrolls.Load())
+		})
+	}
+}
+
+func waitForExchangeWaiters(t *testing.T, s *session, want int) {
+	t.Helper()
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.exchange != nil && s.exchange.waiters == want }, 2*time.Second, time.Millisecond)
+}
+
+func TestConcurrentCallersShareFailedExchange(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		for _, empty := range []bool{false, true} {
+			t.Run(fmt.Sprintf("recovery=%v/empty=%v", recovery, empty), func(t *testing.T) {
+				entered, release := make(chan struct{}), make(chan struct{})
+				defer close(release)
+				exchangeErr := errors.New("backend unavailable")
+				var enrolls atomic.Int32
+				m := testManager(&testClient{enroll: func(context.Context, string) (string, error) {
+					if enrolls.Add(1) == 1 {
+						close(entered)
+						<-release
+						if empty {
+							return "", nil
+						}
+						return "", exchangeErr
+					}
+					return "fresh", nil
+				}})
+				if recovery {
+					require.NoError(t, m.Seed(context.Background(), "expired"))
+				}
+				s, err := m.getSession(context.Background())
+				require.NoError(t, err)
+				request := func(ctx context.Context) error {
+					return m.Request(ctx, func(_ context.Context, _ backendclient.Client, jwt string) error {
+						if jwt == "expired" {
+							return &backendclient.HTTPStatusError{StatusCode: 401}
+						}
+						assert.Equal(t, "fresh", jwt)
+						return nil
+					})
+				}
+				const n = 8
+				results := make(chan error, n)
+				for range n {
+					go func() { results <- request(context.Background()) }()
+				}
+				<-entered
+				waitForExchangeWaiters(t, s, n)
+				// An explicit send lets cleanup close the channel if synchronization fails.
+				release <- struct{}{}
+				for range n {
+					err := <-results
+					if empty {
+						require.ErrorContains(t, err, "empty JWT")
+					} else {
+						require.ErrorIs(t, err, exchangeErr)
+					}
+				}
+				require.EqualValues(t, 1, enrolls.Load())
+				require.NoError(t, request(context.Background()))
+				require.EqualValues(t, 2, enrolls.Load())
+			})
+		}
+	}
+}
+
+func TestCancelingExchangeInitiatorDoesNotCancelWaiter(t *testing.T) {
+	entered, release, exchangeCanceled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var enrolls atomic.Int32
+	m := testManager(&testClient{enroll: func(ctx context.Context, _ string) (string, error) {
+		enrolls.Add(1)
+		close(entered)
+		select {
+		case <-ctx.Done():
+			close(exchangeCanceled)
+			return "", ctx.Err()
+		case <-release:
+			return "fresh", nil
+		}
+	}})
+	s, err := m.getSession(context.Background())
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := m.GetJWT(ctx); first <- err }()
+	<-entered
+	go func() {
+		jwt, err := m.GetJWT(context.Background())
+		if err == nil && jwt != "fresh" {
+			err = fmt.Errorf("unexpected JWT")
+		}
+		second <- err
+	}()
+	waitForExchangeWaiters(t, s, 2)
+	cancel()
+	require.ErrorIs(t, <-first, context.Canceled)
+	waitForExchangeWaiters(t, s, 1)
+	select {
+	case <-exchangeCanceled:
+		t.Fatal("one canceled caller canceled another's exchange")
+	default:
+	}
+	release <- struct{}{}
+	require.NoError(t, <-second)
+	require.EqualValues(t, 1, enrolls.Load())
+}
+
+func TestExchangeCanceledWhenAllCallersLeave(t *testing.T) {
+	entered, exchangeCanceled := make(chan struct{}), make(chan struct{})
+	var enrolls atomic.Int32
+	m := testManager(&testClient{enroll: func(ctx context.Context, _ string) (string, error) {
+		if enrolls.Add(1) == 1 {
+			close(entered)
+			<-ctx.Done()
+			close(exchangeCanceled)
+			return "", ctx.Err()
+		}
+		return "fresh", nil
+	}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := m.GetJWT(ctx); done <- err }()
+	<-entered
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	select {
+	case <-exchangeCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unneeded exchange was not canceled")
+	}
+	jwt, err := m.GetJWT(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "fresh", jwt)
+	require.EqualValues(t, 2, enrolls.Load())
 }
