@@ -1,0 +1,57 @@
+
+# Discover each Fleet Intelligence DaemonSet pod independently.
+- job_name: fleet-intelligence-agent
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  metrics_path: /metrics
+
+  kubernetes_sd_configs:
+    - role: pod
+      namespaces:
+        names:
+          - fleet-intelligence
+
+  relabel_configs:
+    # Scrape only pods owned by the agent DaemonSet.
+    - source_labels:
+        - __meta_kubernetes_pod_controller_kind
+        - __meta_kubernetes_pod_controller_name
+      action: keep
+      regex: DaemonSet;fleet-intelligence-agent
+
+    # Scrape only explicitly annotated agent pods.
+    - source_labels:
+        - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+      action: keep
+      regex: "true"
+
+    - source_labels:
+        - __meta_kubernetes_pod_phase
+      action: keep
+      regex: Running
+
+    # Use the annotated metrics path.
+    - source_labels:
+        - __meta_kubernetes_pod_annotation_prometheus_io_path
+      action: replace
+      target_label: __metrics_path__
+      regex: (.+)
+
+    # Use each pod's IP and metrics port, not a load-balanced Service.
+    - source_labels:
+        - __meta_kubernetes_pod_ip
+        - __meta_kubernetes_pod_annotation_prometheus_io_port
+      action: replace
+      target_label: __address__
+      regex: (.+);(\d+)
+      replacement: $1:$2
+
+    # Preserve per-agent identity in Prometheus.
+    - source_labels: [__meta_kubernetes_namespace]
+      target_label: namespace
+
+    - source_labels: [__meta_kubernetes_pod_name]
+      target_label: pod
+
+    - source_labels: [__meta_kubernetes_pod_node_name]
+      target_label: node
