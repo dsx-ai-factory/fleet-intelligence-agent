@@ -30,7 +30,9 @@ import (
 )
 
 var ErrNotEnrolled = errors.New("agent not enrolled")
-var errEnrollmentChanged = errors.New("agent enrollment changed during request")
+
+// ErrEnrollmentChanged means a prepared request must be rebuilt for the new enrollment.
+var ErrEnrollmentChanged = errors.New("agent enrollment changed during request")
 
 type ClientFactory func(string) (backendclient.Client, error)
 type EnrollmentSource func(context.Context) (agentstate.Enrollment, error)
@@ -305,7 +307,7 @@ func (m *Manager) checkSession(ctx context.Context, expected *session) error {
 		return err
 	}
 	if current != expected {
-		return errEnrollmentChanged
+		return ErrEnrollmentChanged
 	}
 	return nil
 }

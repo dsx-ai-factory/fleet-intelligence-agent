@@ -423,7 +423,7 @@ func TestEnrollmentChangeDuringRecoveryPreventsReplay(t *testing.T) {
 			_, err := m.getSession(context.Background())
 			close(release)
 			require.NoError(t, err)
-			require.ErrorIs(t, <-done, errEnrollmentChanged)
+			require.ErrorIs(t, <-done, ErrEnrollmentChanged)
 			require.EqualValues(t, 1, calls.Load())
 		})
 	}
@@ -468,7 +468,7 @@ func TestEnrollmentChangeBefore401PreventsReplay(t *testing.T) {
 			}
 			mu.Unlock()
 			close(release)
-			require.ErrorIs(t, <-done, errEnrollmentChanged)
+			require.ErrorIs(t, <-done, ErrEnrollmentChanged)
 			require.EqualValues(t, 1, calls.Load())
 			require.Zero(t, enrolls.Load())
 			// A later workflow may acquire credentials for the new enrollment, but the

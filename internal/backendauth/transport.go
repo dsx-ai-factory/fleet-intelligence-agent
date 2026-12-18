@@ -89,7 +89,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		if current != s {
-			return nil, errEnrollmentChanged
+			return nil, ErrEnrollmentChanged
 		}
 		if req.GetBody == nil && req.Body != nil && req.Body != http.NoBody {
 			return nil, fmt.Errorf("cannot replay authenticated telemetry request body")

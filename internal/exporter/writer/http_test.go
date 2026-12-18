@@ -19,11 +19,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +38,8 @@ import (
 	resourcev1 "go.opentelemetry.io/proto/otlp/resource/v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/collector"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/converter"
@@ -1313,6 +1317,61 @@ func TestTelemetrySignalsRefreshIndependently(t *testing.T) {
 				require.Zero(t, metrics)
 			}
 			require.GreaterOrEqual(t, logs, 1)
+		})
+	}
+}
+
+func TestManagedWriterDoesNotRetryChangedEnrollment(t *testing.T) {
+	for _, signal := range []string{"metrics", "logs", "both"} {
+		t.Run(signal, func(t *testing.T) {
+			var mu sync.Mutex
+			enrollment := agentstate.Enrollment{SAK: "sak-a", Revision: "one"}
+			var uploads, enrolls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/agent/enroll" {
+					enrolls.Add(1)
+					_, _ = io.WriteString(w, `{"jwtAssertion":"B"}`)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				assert.NotEmpty(t, body)
+				if uploads.Add(1) == 1 {
+					assert.Equal(t, "Bearer A", r.Header.Get("Authorization"))
+					mu.Lock()
+					enrollment.SAK = "sak-b"
+					enrollment.Revision = "two"
+					mu.Unlock()
+					w.WriteHeader(401)
+					return
+				}
+				w.WriteHeader(204)
+			}))
+			defer server.Close()
+			enrollment.BaseURL = server.URL
+			auth := backendauth.New(func(context.Context) (agentstate.Enrollment, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return enrollment, nil
+			})
+			require.NoError(t, auth.Seed(context.Background(), "A"))
+			conv := &mockOTLPConverter{convertFunc: func(*collector.HealthData) *converter.OTLPData {
+				data := &converter.OTLPData{}
+				if signal != "logs" {
+					data.Metrics = &metricsv1.MetricsData{ResourceMetrics: []*metricsv1.ResourceMetrics{{}}}
+				}
+				if signal != "metrics" {
+					data.Logs = &logsv1.LogsData{ResourceLogs: []*logsv1.ResourceLogs{{}}}
+				}
+				return data
+			}}
+			writer := NewManagedHTTPWriter(auth.HTTPClient(server.Client()), conv)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, err := writer.Send(ctx, &collector.HealthData{}, server.URL+"/metrics", server.URL+"/logs", 3, "")
+			require.ErrorIs(t, err, backendauth.ErrEnrollmentChanged)
+			require.EqualValues(t, 1, uploads.Load())
+			require.Zero(t, enrolls.Load())
 		})
 	}
 }

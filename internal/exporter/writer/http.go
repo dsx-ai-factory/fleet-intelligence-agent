@@ -133,6 +133,11 @@ func (w *httpWriter) Send(ctx context.Context, data *collector.HealthData, metri
 
 		token, err := w.sendOTLPRequestWithRetry(ctx, metricsBytes, "metrics", data.CollectionID, data.MachineID, metricsEndpoint, maxRetries, authToken)
 		if err != nil {
+			// Both signals belong to this prepared export. Do not send logs
+			// under a new enrollment after metrics detected a session change.
+			if errors.Is(err, backendauth.ErrEnrollmentChanged) {
+				return newToken, fmt.Errorf("enrollment changed during metrics export: %w", err)
+			}
 			log.Logger.Errorw("Failed to send metrics data after all retries",
 				"collection_id", data.CollectionID,
 				"error", err,
@@ -374,7 +379,7 @@ func (w *httpWriter) isUnauthorizedError(err error) bool {
 // check, so a second 401 means the refreshed token was rejected too.
 func isRetryableError(err error) bool {
 	// Managed telemetry can fail during SAK exchange before any upload response.
-	if errors.Is(err, backendauth.ErrNotEnrolled) {
+	if errors.Is(err, backendauth.ErrNotEnrolled) || errors.Is(err, backendauth.ErrEnrollmentChanged) {
 		return false
 	}
 	var statusErr *backendclient.HTTPStatusError
