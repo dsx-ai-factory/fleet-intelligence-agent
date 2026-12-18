@@ -29,13 +29,20 @@ const (
 	MetadataKeyComputeZone    = "compute_zone"
 )
 
+// Enrollment is an atomic snapshot of persisted credentials. Revision changes
+// even when re-enrollment uses the same endpoint and SAK. It contains no JWT.
+type Enrollment struct {
+	BaseURL  string
+	SAK      string
+	Revision string
+}
+
 // State provides local persisted metadata/state access for backend workflows.
 type State interface {
 	GetBackendBaseURL(ctx context.Context) (value string, ok bool, err error)
 	SetBackendBaseURL(ctx context.Context, value string) error
 
-	GetJWT(ctx context.Context) (value string, ok bool, err error)
-	SetJWT(ctx context.Context, value string) error
+	GetEnrollment(ctx context.Context) (Enrollment, error)
 
 	GetSAK(ctx context.Context) (value string, ok bool, err error)
 	SetSAK(ctx context.Context, value string) error

@@ -109,3 +109,53 @@ flowchart TD
 - If DCGM is unavailable, DCGM-backed GPU components degrade while non-DCGM components can continue.
 - If GPU runtime/device access is unavailable in Kubernetes, GPU-facing checks may fail or report degraded state.
 - If upstream signals recover, component health transitions back based on normal collection/evaluation cycles.
+
+## Backend authentication and JWT recovery
+
+Inventory, nonce, attestation, and direct telemetry share one thread-safe,
+in-memory authentication manager. SQLite stores the service access key (SAK),
+backend endpoint, enrollment revision, and node identity; it does not store JWTs.
+On upgrade, the daemon removes the old persisted JWT without changing identity
+or enrollment configuration. The SAK remains sensitive and requires the same
+state-file protections as before.
+
+On first use after startup, the manager exchanges the SAK at `/v1/agent/enroll`
+for a JWT. Successful responses can refresh that JWT through the `jwt_assertion`
+header or the nonce response's `jwtAssertion` JSON field. Headers take precedence
+when both are present. Refreshes are accepted only if the session still contains
+the JWT used by that request, so a late response cannot replace another accepted
+refresh. JWTs are never copied back into SQLite.
+
+On HTTP `401`, the manager reuses a concurrently refreshed token or exchanges
+the SAK and retries once. Concurrent acquisition and recovery share the same
+exchange, including its error. Existing waiters receive that result; a later
+independent call may retry. Each caller may cancel its own wait, and the exchange
+is canceled when no callers remain. A 401 replay stays within the original
+enrollment; if enrollment changes, the workflow returns an error so a later run
+can rebuild its payload. Other HTTP errors, including `403`, do not trigger re-enrollment.
+The recovered JWT stays in memory even if the replay fails or is canceled.
+Metrics and logs use the same manager, so a refresh from one signal is available
+to the next signal and to API workflows immediately.
+
+An endpoint, SAK, or enrollment revision change starts a new session; unenrollment
+clears the active session. Old in-flight responses update only their old session.
+The enrollment CLI retains its initial JWT in memory for its best-effort inventory
+sync. After a process restart, the agent obtains a new JWT using the stored SAK.
+JWT-to-JWT renewal remains supported for compatibility with the current backend;
+requiring the SAK for every renewal is a separate backend protocol change.
+
+For standalone telemetry without enrollment, the exporter uses its configured
+token or sends without authentication. It checks enrollment before each upload,
+so enrollment and unenrollment take effect without a restart. One enrollment
+snapshot selects managed authentication and its backend destinations together.
+Standalone tokens are sent only to the explicitly configured standalone endpoints,
+even when an earlier metadata read populated backend URLs before unenrollment. Errors reading enrollment stop the upload rather than silently switching
+authentication modes.
+
+When telemetry uses the OTel gateway, the gateway owns its backend JWT; agents do
+not send their JWTs to it. Metrics and logs share the gateway's authentication
+extension. Both signals consume refresh headers on successful initial and retried
+responses, and can re-enroll and replay a rejected request once. Concurrent
+rejections share recovered credentials, and failed responses do not replace the
+JWT. Gateway service-key rotation follows the mounted Secret behavior described
+in [Helm installation](install-helm.md).

@@ -32,7 +32,6 @@ import (
 	pkgmetadata "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metadata"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
-	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/endpoint"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/collector"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/converter"
@@ -42,16 +41,17 @@ import (
 // Ensure healthExporter implements the Exporter interface
 var _ Exporter = (*healthExporter)(nil)
 
-var newBackendClient = backendclient.New
-
 // healthExporter implements the Exporter interface with improved architecture
 type healthExporter struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	options    *exporterOptions
-	collector  collector.Collector
-	fileWriter writer.FileWriter
-	httpWriter writer.HTTPWriter
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	options                   *exporterOptions
+	collector                 collector.Collector
+	fileWriter                writer.FileWriter
+	httpWriter                writer.HTTPWriter
+	managedHTTPWriter         writer.HTTPWriter
+	configuredMetricsEndpoint string
+	configuredLogsEndpoint    string
 
 	// Last export timestamp for tracking
 	lastExport time.Time
@@ -99,17 +99,17 @@ func New(ctx context.Context, opts ...ExporterOption) (Exporter, error) {
 	}
 
 	exporter := &healthExporter{
-		ctx:        cctx,
-		cancel:     cancel,
-		options:    options,
-		collector:  dataCollector,
-		fileWriter: fileWriter,
-		httpWriter: httpWriter,
+		ctx:                       cctx,
+		cancel:                    cancel,
+		options:                   options,
+		collector:                 dataCollector,
+		fileWriter:                fileWriter,
+		httpWriter:                httpWriter,
+		configuredMetricsEndpoint: options.config.MetricsEndpoint,
+		configuredLogsEndpoint:    options.config.LogsEndpoint,
 	}
-
-	// Set JWT refresh function on the HTTP writer
-	if !collectorMode {
-		httpWriter.SetJWTRefreshFunc(exporter.refreshJWTToken)
+	if !collectorMode && options.auth != nil {
+		exporter.managedHTTPWriter = writer.NewManagedHTTPWriter(options.auth.HTTPClient(options.httpClient), otlpConverter)
 	}
 
 	return exporter, nil
@@ -238,36 +238,61 @@ func (e *healthExporter) exportToFile(data *collector.HealthData) error {
 
 // exportToHTTP sends health data via HTTP
 func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.HealthData) error {
-	// Skip export if no endpoints are configured
-	if e.options.config.MetricsEndpoint == "" && e.options.config.LogsEndpoint == "" {
+	collectorMode := strings.TrimRight(e.options.config.CollectorEndpoint, "/") != ""
+	httpWriter := e.httpWriter
+	managed := false
+	// Plain HTTP may use only the explicitly configured standalone destinations,
+	// never URLs populated by an earlier enrollment metadata read.
+	metricsEndpoint, logsEndpoint := e.configuredMetricsEndpoint, e.configuredLogsEndpoint
+	if collectorMode {
+		metricsEndpoint, logsEndpoint = e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint
+	} else if e.options.auth != nil {
+		baseURL, enrolled, err := e.options.auth.BackendBaseURL(ctx)
+		if err != nil {
+			return fmt.Errorf("read telemetry enrollment: %w", err)
+		}
+		managed = enrolled
+		if managed {
+			httpWriter = e.managedHTTPWriter
+			base, err := endpoint.ValidateBackendEndpoint(baseURL)
+			if err != nil {
+				return fmt.Errorf("validate telemetry backend: %w", err)
+			}
+			metricsEndpoint, logsEndpoint = "", ""
+			// Preserve which signals are enabled, but derive their destinations from
+			// the same snapshot that selected managed authentication.
+			if e.options.config.MetricsEndpoint != "" {
+				metricsEndpoint, err = endpoint.JoinPath(base, "api", "v1", "health", "metrics")
+				if err != nil {
+					return fmt.Errorf("derive metrics endpoint: %w", err)
+				}
+			}
+			if e.options.config.LogsEndpoint != "" {
+				logsEndpoint, err = endpoint.JoinPath(base, "api", "v1", "health", "logs")
+				if err != nil {
+					return fmt.Errorf("derive logs endpoint: %w", err)
+				}
+			}
+		}
+	}
+	if metricsEndpoint == "" && logsEndpoint == "" {
 		log.Logger.Infow("No endpoints configured, skipping HTTP export")
 		return nil
 	}
-
-	collectorMode := strings.TrimRight(e.options.config.CollectorEndpoint, "/") != ""
-	if e.options.config.AuthToken == "" && !collectorMode {
+	if e.options.config.AuthToken == "" && !collectorMode && !managed {
 		log.Logger.Warnw("No auth token configured, exporting without authentication")
 	}
 
 	authToken := e.options.config.AuthToken
-	if collectorMode {
+	if collectorMode || managed {
 		authToken = ""
 	}
-	newToken, sendErr := e.httpWriter.Send(ctx, data, e.options.config.MetricsEndpoint, e.options.config.LogsEndpoint, e.options.config.RetryMaxAttempts, authToken)
+	newToken, sendErr := httpWriter.Send(ctx, data, metricsEndpoint, logsEndpoint, e.options.config.RetryMaxAttempts, authToken)
 
-	// If we received a new JWT token, update it in metadata and config.
-	// This runs even when Send returned an error, because one signal may have
-	// succeeded and returned a refreshed token while the other failed.
-	if !collectorMode && newToken != "" && newToken != e.options.config.AuthToken {
-		log.Logger.Info("Updating JWT token from server response")
-
-		if err := e.updateTokenInMetadata(ctx, newToken); err != nil {
-			log.Logger.Errorw("Failed to update JWT token in metadata", "error", err)
-			// Don't fail the export if token update fails
-		} else {
-			e.options.config.AuthToken = newToken
-			log.Logger.Infow("Successfully updated JWT token")
-		}
+	// Explicit standalone tokens may rotate in memory. Enrolled requests use
+	// the shared manager's transport and never copy JWTs into config or SQLite.
+	if !collectorMode && !managed && newToken != "" {
+		e.options.config.AuthToken = newToken
 	}
 
 	if sendErr != nil {
@@ -331,6 +356,15 @@ func (e *healthExporter) refreshConfigFromMetadata(ctx context.Context) {
 		logsEndpoint = e.readValidatedEndpoint(ctx, "logs_endpoint")
 	}
 
+	// Restore explicit standalone endpoints when enrollment metadata is absent,
+	// including after unenrollment. Never retain derived backend URLs as fallback.
+	if metricsEndpoint == "" {
+		metricsEndpoint = e.configuredMetricsEndpoint
+	}
+	if logsEndpoint == "" {
+		logsEndpoint = e.configuredLogsEndpoint
+	}
+
 	{
 		if e.options.config.MetricsEndpoint != metricsEndpoint {
 			e.options.config.MetricsEndpoint = metricsEndpoint
@@ -353,84 +387,7 @@ func (e *healthExporter) refreshConfigFromMetadata(ctx context.Context) {
 		}
 	}
 
-	// Load auth token (update even if empty to handle un-enrollment)
-	if token, err := pkgmetadata.ReadMetadata(ctx, e.options.dbRO, pkgmetadata.MetadataKeyToken); err == nil {
-		if e.options.config.AuthToken != token {
-			e.options.config.AuthToken = token
-			if token == "" {
-				log.Logger.Infow("cleared auth token from metadata")
-			} else {
-				log.Logger.Infow("updated auth token from metadata")
-			}
-		}
-	} else {
-		log.Logger.Errorw("failed to read auth token from metadata", "error", err)
-	}
-}
-
-// updateTokenInMetadata updates the JWT token in the metadata database
-func (e *healthExporter) updateTokenInMetadata(ctx context.Context, newToken string) error {
-	// Use the passed database connection instead of opening a new one
-	if e.options.dbRW == nil {
-		return fmt.Errorf("no read-write database connection available for token update")
-	}
-
-	if err := pkgmetadata.SetMetadata(ctx, e.options.dbRW, pkgmetadata.MetadataKeyToken, newToken); err != nil {
-		return fmt.Errorf("failed to update JWT token in metadata: %w", err)
-	}
-
-	return nil
-}
-
-// refreshJWTToken attempts to get a new JWT token using the stored SAK token
-func (e *healthExporter) refreshJWTToken(ctx context.Context) (string, error) {
-	// Use the passed database connection to read SAK token and endpoints
-	if e.options.dbRO == nil {
-		return "", fmt.Errorf("no database connection available for JWT refresh")
-	}
-
-	// Read SAK token from metadata
-	sakToken, err := pkgmetadata.ReadMetadata(ctx, e.options.dbRO, "sak_token")
-	if err != nil || sakToken == "" {
-		return "", fmt.Errorf("no SAK token available for JWT refresh")
-	}
-
-	baseURL, err := pkgmetadata.ReadMetadata(ctx, e.options.dbRO, "backend_base_url")
-	if err == nil && baseURL != "" {
-		if _, validateErr := endpoint.ValidateBackendEndpoint(baseURL); validateErr != nil {
-			log.Logger.Errorw("ignoring invalid backend base URL for JWT refresh", "backend_base_url", baseURL, "error", validateErr)
-			baseURL = ""
-		}
-	}
-	if err != nil || baseURL == "" {
-		baseURL, err = e.readLegacyBackendBaseURL(ctx)
-		if err != nil {
-			return "", err
-		}
-		if baseURL == "" {
-			return "", fmt.Errorf("no backend base URL available for JWT refresh")
-		}
-	}
-
-	client, err := newBackendClient(baseURL)
-	if err != nil {
-		return "", fmt.Errorf("failed to create backend client for JWT refresh: %w", err)
-	}
-	newJWT, err := client.Enroll(ctx, sakToken)
-	if err != nil {
-		return "", fmt.Errorf("failed to refresh JWT token: %w", err)
-	}
-
-	// Update JWT token in metadata using the read-write connection
-	if e.options.dbRW != nil {
-		if err := pkgmetadata.SetMetadata(ctx, e.options.dbRW, pkgmetadata.MetadataKeyToken, newJWT); err != nil {
-			log.Logger.Errorw("Failed to update refreshed JWT token in metadata", "error", err)
-			// Don't fail the refresh, just log the error
-		}
-	}
-
-	log.Logger.Infow("Successfully refreshed JWT token")
-	return newJWT, nil
+	// Authentication is owned by the shared manager, never metadata's old JWT.
 }
 
 func (e *healthExporter) readValidatedEndpoint(ctx context.Context, key string) string {
@@ -444,20 +401,4 @@ func (e *healthExporter) readValidatedEndpoint(ctx context.Context, key string) 
 		return ""
 	}
 	return validated.String()
-}
-
-func (e *healthExporter) readLegacyBackendBaseURL(ctx context.Context) (string, error) {
-	for _, key := range []string{"enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint"} {
-		value, err := pkgmetadata.ReadMetadata(ctx, e.options.dbRO, key)
-		if err != nil || value == "" {
-			continue
-		}
-		baseURL, err := endpoint.DeriveBackendBaseURL(value)
-		if err != nil {
-			log.Logger.Errorw("ignoring invalid legacy backend endpoint for JWT refresh", "key", key, "value", value, "error", err)
-			continue
-		}
-		return baseURL, nil
-	}
-	return "", nil
 }

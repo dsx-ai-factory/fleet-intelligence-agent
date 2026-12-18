@@ -31,6 +31,7 @@ import (
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/collector"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/exporter/converter"
@@ -93,6 +94,11 @@ func NewCollectorHTTPWriter(httpClient *http.Client, otlpConverter converter.OTL
 	return &httpWriter{httpClient: httpClient, otlpConverter: otlpConverter, collectorMode: true}
 }
 
+// NewManagedHTTPWriter delegates authentication and 401 recovery to its HTTP transport.
+func NewManagedHTTPWriter(client *http.Client, converter converter.OTLPConverter) HTTPWriter {
+	return &httpWriter{httpClient: client, otlpConverter: converter, collectorMode: true}
+}
+
 // SetJWTRefreshFunc sets the JWT refresh function
 func (w *httpWriter) SetJWTRefreshFunc(refreshFunc JWTRefreshFunc) {
 	w.jwtRefreshFunc = refreshFunc
@@ -127,14 +133,21 @@ func (w *httpWriter) Send(ctx context.Context, data *collector.HealthData, metri
 
 		token, err := w.sendOTLPRequestWithRetry(ctx, metricsBytes, "metrics", data.CollectionID, data.MachineID, metricsEndpoint, maxRetries, authToken)
 		if err != nil {
+			// Both signals belong to this prepared export. Do not send logs
+			// under a new enrollment after metrics detected a session change.
+			if errors.Is(err, backendauth.ErrEnrollmentChanged) {
+				return newToken, fmt.Errorf("enrollment changed during metrics export: %w", err)
+			}
 			log.Logger.Errorw("Failed to send metrics data after all retries",
 				"collection_id", data.CollectionID,
 				"error", err,
 				"size_bytes", len(metricsBytes))
 			// Continue to send logs even if metrics fail
 			sendErrs = append(sendErrs, fmt.Errorf("failed to send metrics data: %w", err))
-		} else if token != "" {
+		}
+		if token != "" {
 			newToken = token
+			authToken = token
 		}
 	}
 
@@ -148,13 +161,14 @@ func (w *httpWriter) Send(ctx context.Context, data *collector.HealthData, metri
 		token, err := w.sendOTLPRequestWithRetry(ctx, logsBytes, "logs", data.CollectionID, data.MachineID, logsEndpoint, maxRetries, authToken)
 		if err != nil {
 			sendErrs = append(sendErrs, fmt.Errorf("failed to send critical logs data (includes events): %w", err))
-		} else if token != "" {
+		}
+		if token != "" {
 			newToken = token
 		}
 	}
 
 	// Return any refreshed token alongside the error so the caller can still
-	// persist it when only one signal failed.
+	// retain it in memory when only one signal failed.
 	if err := errors.Join(sendErrs...); err != nil {
 		return newToken, err
 	}
@@ -170,6 +184,10 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 	}
 
 	currentAuthToken := authToken
+	// Remember the latest JWT obtained from a response header or re-enrollment.
+	// Return it even if the replay has no refresh header or fails, so the caller
+	// can save it and use it for subsequent uploads, including logs.
+	var refreshedToken string
 	var lastErr error
 	jwtRefreshAttempted := false
 
@@ -183,7 +201,12 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 					"attempt", attempt,
 					"total_attempts", maxRetries)
 			}
-			return token, nil
+			// token is only this response's refresh header. An empty header must
+			// not discard a JWT obtained by re-enrollment before this replay.
+			if token != "" {
+				refreshedToken = token
+			}
+			return refreshedToken, nil
 		}
 
 		lastErr = err
@@ -203,7 +226,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 					"data_type", dataType,
 					"collection_id", collectionID)
 				if !isRetryableRefreshError(refreshErr) {
-					return "", fmt.Errorf("non-retryable JWT refresh error on attempt %d: %w", attempt, refreshErr)
+					return refreshedToken, fmt.Errorf("non-retryable JWT refresh error on attempt %d: %w", attempt, refreshErr)
 				}
 				// A temporary refresh failure is retried like a failed send; the
 				// next 401 attempts the refresh again.
@@ -213,6 +236,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 					"data_type", dataType,
 					"collection_id", collectionID)
 				currentAuthToken = newJWT
+				refreshedToken = newJWT
 				jwtRefreshAttempted = true
 				// Don't increment attempt counter for JWT refresh retry
 				// Next push should use the new JWT token and succeed
@@ -229,7 +253,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 				"endpoint", endpoint,
 				"attempt", attempt,
 				"error", err)
-			return "", fmt.Errorf("non-retryable error on attempt %d: %w", attempt, err)
+			return refreshedToken, fmt.Errorf("non-retryable error on attempt %d: %w", attempt, err)
 		}
 
 		// If this was the last attempt, don't wait
@@ -250,7 +274,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 		// Wait before retrying (with context cancellation support)
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return refreshedToken, ctx.Err()
 		case <-time.After(delay):
 			// Continue to next attempt
 		}
@@ -263,7 +287,7 @@ func (w *httpWriter) sendOTLPRequestWithRetry(ctx context.Context, reqData []byt
 		"total_attempts", maxRetries,
 		"final_error", lastErr)
 
-	return "", fmt.Errorf("failed after %d attempts: %w", maxRetries, lastErr)
+	return refreshedToken, fmt.Errorf("failed after %d attempts: %w", maxRetries, lastErr)
 }
 
 // sendOTLPRequest sends a single OTLP request
@@ -354,6 +378,15 @@ func (w *httpWriter) isUnauthorizedError(err error) bool {
 // result on every attempt. A 401 gets one retry with a refreshed JWT before this
 // check, so a second 401 means the refreshed token was rejected too.
 func isRetryableError(err error) bool {
+	// Managed telemetry can fail during SAK exchange before any upload response.
+	if errors.Is(err, backendauth.ErrNotEnrolled) || errors.Is(err, backendauth.ErrEnrollmentChanged) {
+		return false
+	}
+	var statusErr *backendclient.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return isRetryableStatus(statusErr.StatusCode)
+	}
+
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) {
 		return true

@@ -26,26 +26,19 @@ import (
 )
 
 type testJWTProvider struct {
-	jwt    string
-	setJWT string
+	jwt string
 }
 
 func (p *testJWTProvider) GetJWT(context.Context) (string, error) { return p.jwt, nil }
-func (p *testJWTProvider) SetJWT(_ context.Context, value string) error {
-	p.setJWT = value
-	p.jwt = value
-	return nil
-}
 
 type testNonceProvider struct {
-	nonce        string
-	refreshTS    time.Time
-	refreshedJWT string
-	err          error
+	nonce     string
+	refreshTS time.Time
+	err       error
 }
 
-func (p *testNonceProvider) GetNonce(context.Context, string, string) (string, time.Time, string, error) {
-	return p.nonce, p.refreshTS, p.refreshedJWT, p.err
+func (p *testNonceProvider) GetNonce(context.Context, string, string) (string, time.Time, error) {
+	return p.nonce, p.refreshTS, p.err
 }
 
 type testEvidenceCollector struct {
@@ -94,7 +87,7 @@ func TestCollectOnceSuccess(t *testing.T) {
 	manager := NewManager(
 		func(context.Context) (string, error) { return "node-1", nil },
 		jwtProvider,
-		&testNonceProvider{nonce: "abc123", refreshTS: refreshTS, refreshedJWT: "new-jwt"},
+		&testNonceProvider{nonce: "abc123", refreshTS: refreshTS},
 		&testEvidenceCollector{resp: &SDKResponse{ResultCode: 200, ResultMessage: "ok"}},
 		submitter,
 		AttestationConfig{},
@@ -105,9 +98,8 @@ func TestCollectOnceSuccess(t *testing.T) {
 	require.True(t, result.Success)
 	require.Equal(t, "node-1", result.AgentUUID)
 	require.Equal(t, refreshTS, result.NonceRefreshTimestamp)
-	require.Equal(t, "new-jwt", jwtProvider.setJWT)
 	require.NotNil(t, submitter.submitted.result)
-	require.Equal(t, "new-jwt", submitter.submitted.jwt)
+	require.Equal(t, "old-jwt", submitter.submitted.jwt)
 	require.True(t, submitter.submitted.result.Success)
 }
 
@@ -248,15 +240,7 @@ func TestBackendSubmitterValidationDoesNotBlockSubmit(t *testing.T) {
 }
 
 func TestStateJWTProviderAndAgentUUIDProviderErrors(t *testing.T) {
-	_, err := NewStateJWTProvider(nil).GetJWT(context.Background())
-	require.ErrorContains(t, err, "requires agent state")
-	err = NewStateJWTProvider(nil).SetJWT(context.Background(), "x")
-	require.ErrorContains(t, err, "requires agent state")
-
-	_, err = NewStateJWTProvider(&stubState{}).GetJWT(context.Background())
-	require.ErrorContains(t, err, "jwt not available")
-
-	_, err = NewStateAgentUUIDProvider(nil)(context.Background())
+	_, err := NewStateAgentUUIDProvider(nil)(context.Background())
 	require.ErrorContains(t, err, "requires agent state")
 	_, err = NewStateAgentUUIDProvider(&stubState{})(context.Background())
 	require.ErrorContains(t, err, "agent UUID not available")

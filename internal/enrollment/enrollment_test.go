@@ -27,6 +27,7 @@ import (
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentidentity"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
 )
@@ -81,7 +82,7 @@ func TestEnrollWorkflow(t *testing.T) {
 		ensureCalled = true
 		return "4c4c4544-0053-5210-8038-c8c04f583034", nil
 	}
-	syncInventoryAfterEnroll = func(ctx context.Context, cfg *config.Config) error {
+	syncInventoryAfterEnroll = func(ctx context.Context, cfg *config.Config, _ *backendauth.Manager) error {
 		require.True(t, ensureCalled, "agent UUID should be initialized before post-enroll inventory sync")
 		syncCalled = true
 		return nil
@@ -114,7 +115,7 @@ func TestEnrollWorkflowPassesConfigToInventorySync(t *testing.T) {
 			Enabled: true,
 		},
 	}
-	syncInventoryAfterEnroll = func(ctx context.Context, gotCfg *config.Config) error {
+	syncInventoryAfterEnroll = func(ctx context.Context, gotCfg *config.Config, _ *backendauth.Manager) error {
 		require.Same(t, wantCfg, gotCfg)
 		return nil
 	}
@@ -137,7 +138,7 @@ func TestEnrollWorkflowStoresOptionalMetadata(t *testing.T) {
 	newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
 		return &fakeBackendClient{enrollJWT: "jwt-token"}, nil
 	}
-	syncInventoryAfterEnroll = func(context.Context, *config.Config) error { return nil }
+	syncInventoryAfterEnroll = func(context.Context, *config.Config, *backendauth.Manager) error { return nil }
 
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
@@ -178,7 +179,6 @@ func TestStoreConfigInMetadataPreservesOptionalMetadataWhenUnset(t *testing.T) {
 	err := storeConfigInMetadata(
 		ctx,
 		"https://example.com",
-		"jwt-token",
 		"sak-token",
 		time.Now().UTC(),
 		EnrollMetadata{
@@ -191,7 +191,6 @@ func TestStoreConfigInMetadataPreservesOptionalMetadataWhenUnset(t *testing.T) {
 	err = storeConfigInMetadata(
 		ctx,
 		"https://example.com",
-		"jwt-token-2",
 		"sak-token-2",
 		time.Now().UTC(),
 		EnrollMetadata{},
@@ -222,7 +221,6 @@ func TestStoreConfigInMetadataClearsOptionalMetadataWhenSetToEmpty(t *testing.T)
 	err := storeConfigInMetadata(
 		ctx,
 		"https://example.com",
-		"jwt-token",
 		"sak-token",
 		time.Now().UTC(),
 		EnrollMetadata{
@@ -235,7 +233,6 @@ func TestStoreConfigInMetadataClearsOptionalMetadataWhenSetToEmpty(t *testing.T)
 	err = storeConfigInMetadata(
 		ctx,
 		"https://example.com",
-		"jwt-token-2",
 		"sak-token-2",
 		time.Now().UTC(),
 		EnrollMetadata{
@@ -269,7 +266,7 @@ func TestEnrollWorkflowDefaultWrapperUsesNilConfig(t *testing.T) {
 		return &fakeBackendClient{enrollJWT: "jwt-token"}, nil
 	}
 
-	syncInventoryAfterEnroll = func(ctx context.Context, gotCfg *config.Config) error {
+	syncInventoryAfterEnroll = func(ctx context.Context, gotCfg *config.Config, _ *backendauth.Manager) error {
 		require.Nil(t, gotCfg)
 		return nil
 	}
@@ -294,7 +291,7 @@ func TestEnrollWorkflowNormalizesLegacyEndpointToBaseURL(t *testing.T) {
 		require.Equal(t, "https://example.com", rawBaseURL)
 		return client, nil
 	}
-	syncInventoryAfterEnroll = func(context.Context, *config.Config) error { return nil }
+	syncInventoryAfterEnroll = func(context.Context, *config.Config, *backendauth.Manager) error { return nil }
 
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
@@ -368,11 +365,11 @@ func TestEnrollWorkflowErrors(t *testing.T) {
 		ensureAgentUUID = func(context.Context, agentidentity.State) (string, error) {
 			return "", errors.New("identity store failed")
 		}
-		syncInventoryAfterEnroll = func(context.Context, *config.Config) error {
+		syncInventoryAfterEnroll = func(context.Context, *config.Config, *backendauth.Manager) error {
 			t.Fatal("inventory sync should not run when agent UUID initialization fails")
 			return nil
 		}
-		storeEnrollmentConfig = func(context.Context, string, string, string, time.Time, EnrollMetadata) error {
+		storeEnrollmentConfig = func(context.Context, string, string, time.Time, EnrollMetadata) error {
 			t.Fatal("enrollment metadata should not be stored when agent UUID initialization fails")
 			return nil
 		}
@@ -398,7 +395,7 @@ func TestEnrollWorkflowErrors(t *testing.T) {
 			require.Equal(t, "http://localhost:8080", rawBaseURL)
 			return &fakeBackendClient{enrollJWT: "jwt-token"}, nil
 		}
-		syncInventoryAfterEnroll = func(context.Context, *config.Config) error { return nil }
+		syncInventoryAfterEnroll = func(context.Context, *config.Config, *backendauth.Manager) error { return nil }
 
 		tmpHome := t.TempDir()
 		t.Setenv("HOME", tmpHome)
@@ -420,7 +417,7 @@ func TestEnrollWorkflowInventorySyncFailureIsNonFatal(t *testing.T) {
 	newBackendClient = func(rawBaseURL string) (backendclient.Client, error) {
 		return &fakeBackendClient{enrollJWT: "jwt-token"}, nil
 	}
-	syncInventoryAfterEnroll = func(ctx context.Context, cfg *config.Config) error {
+	syncInventoryAfterEnroll = func(ctx context.Context, cfg *config.Config, _ *backendauth.Manager) error {
 		return errors.New("inventory failed")
 	}
 
@@ -448,7 +445,7 @@ func TestEnrollWorkflowInventorySyncTimeoutIsNonFatal(t *testing.T) {
 
 	syncStarted := make(chan struct{})
 	releaseSync := make(chan struct{})
-	syncInventoryAfterEnroll = func(context.Context, *config.Config) error {
+	syncInventoryAfterEnroll = func(context.Context, *config.Config, *backendauth.Manager) error {
 		close(syncStarted)
 		<-releaseSync
 		return nil
@@ -485,7 +482,7 @@ func TestEnrollWorkflowInventorySyncUsesRemainingEnrollTimeout(t *testing.T) {
 	}
 	postEnrollInventorySyncTimeout = time.Minute
 
-	syncInventoryAfterEnroll = func(ctx context.Context, cfg *config.Config) error {
+	syncInventoryAfterEnroll = func(ctx context.Context, cfg *config.Config, _ *backendauth.Manager) error {
 		deadline, ok := ctx.Deadline()
 		require.True(t, ok)
 		require.Less(t, time.Until(deadline), 5*time.Second)
@@ -513,7 +510,6 @@ func TestStoreConfigInMetadataSecuresFreshStateFile(t *testing.T) {
 	err := storeConfigInMetadata(
 		context.Background(),
 		"https://example.com",
-		"jwt-token",
 		"sak-token",
 		time.Now().UTC(),
 		EnrollMetadata{},
@@ -533,4 +529,30 @@ func TestStoreConfigInMetadataSecuresFreshStateFile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	}
+}
+
+func TestEnrollmentCancellationAfterCommitIsNonfatal(t *testing.T) {
+	originalFactory, originalEnsure, originalStore, originalSync := newBackendClient, ensureAgentUUID, storeEnrollmentConfig, syncInventoryAfterEnroll
+	t.Cleanup(func() {
+		newBackendClient = originalFactory
+		ensureAgentUUID = originalEnsure
+		storeEnrollmentConfig = originalStore
+		syncInventoryAfterEnroll = originalSync
+	})
+	newBackendClient = func(string) (backendclient.Client, error) { return &fakeBackendClient{enrollJWT: "initial"}, nil }
+	ensureAgentUUID = func(context.Context, agentidentity.State) (string, error) { return "node", nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	committed := false
+	storeEnrollmentConfig = func(context.Context, string, string, time.Time, EnrollMetadata) error {
+		committed = true
+		cancel()
+		return nil
+	}
+	syncInventoryAfterEnroll = func(context.Context, *config.Config, *backendauth.Manager) error {
+		t.Error("canceled optional sync should not run")
+		return nil
+	}
+	require.NoError(t, Enroll(ctx, "https://backend.example.com", "sak"))
+	require.True(t, committed)
 }

@@ -24,6 +24,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/inventory"
 )
@@ -32,7 +34,6 @@ type fakeState struct {
 	baseURL           string
 	jwt               string
 	sak               string
-	setJWTErr         error
 	agentUUID         string
 	nodeGroup         string
 	computeZone       string
@@ -57,21 +58,8 @@ func (f *fakeState) GetBackendBaseURL(context.Context) (string, bool, error) {
 	return f.baseURL, f.baseURL != "", nil
 }
 func (f *fakeState) SetBackendBaseURL(context.Context, string) error { return nil }
-func (f *fakeState) GetJWT(context.Context) (string, bool, error) {
-	if f.err != nil {
-		return "", false, f.err
-	}
-	return f.jwt, f.jwt != "", nil
-}
-func (f *fakeState) SetJWT(_ context.Context, value string) error {
-	if f.setJWTErr != nil {
-		return f.setJWTErr
-	}
-	f.jwt = value
-	return nil
-}
-func (f *fakeState) GetSAK(context.Context) (string, bool, error) { return f.sak, f.sak != "", nil }
-func (f *fakeState) SetSAK(context.Context, string) error         { return nil }
+func (f *fakeState) GetSAK(context.Context) (string, bool, error)    { return f.sak, f.sak != "", nil }
+func (f *fakeState) SetSAK(context.Context, string) error            { return nil }
 func (f *fakeState) GetAgentUUID(context.Context) (string, bool, error) {
 	if f.err != nil {
 		return "", false, f.err
@@ -187,75 +175,6 @@ func (f *fakeClient) UpsertNode(_ context.Context, agentUUID string, req *backen
 	return f.resp, f.err
 }
 
-func TestBackendSinkRecoversExpiredJWT(t *testing.T) {
-	unauthorized := &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
-	for _, tc := range []struct {
-		name       string
-		sak        string
-		enrollErr  error
-		setErr     error
-		retryErr   error
-		wantCalls  int
-		wantEnroll int
-		wantJWT    string
-		wantError  bool
-	}{
-		{name: "refresh and retry", sak: "sak", wantCalls: 2, wantEnroll: 1, wantJWT: "fresh"},
-		{name: "missing enrollment credential", wantCalls: 1, wantJWT: "expired", wantError: true},
-		{name: "refresh fails", sak: "sak", enrollErr: errors.New("enrollment failed"), wantCalls: 1, wantEnroll: 1, wantJWT: "expired", wantError: true},
-		{name: "persistence fails", sak: "sak", setErr: errors.New("write failed"), wantCalls: 1, wantEnroll: 1, wantJWT: "expired", wantError: true},
-		{name: "retry unauthorized", sak: "sak", retryErr: unauthorized, wantCalls: 2, wantEnroll: 1, wantJWT: "fresh", wantError: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			state := &fakeState{baseURL: "https://example.com", jwt: "expired", sak: tc.sak, agentUUID: "node-1", setJWTErr: tc.setErr}
-			calls, enrolls := 0, 0
-			client := &fakeClient{}
-			client.upsertFn = func(jwt string) (*backendclient.NodeUpsertResponse, error) {
-				calls++
-				if calls == 1 {
-					require.Equal(t, "expired", jwt)
-					return nil, unauthorized
-				}
-				require.Equal(t, "fresh", jwt)
-				return &backendclient.NodeUpsertResponse{}, tc.retryErr
-			}
-			client.enrollFn = func(sak string) (string, error) {
-				enrolls++
-				require.Equal(t, "sak", sak)
-				return "fresh", tc.enrollErr
-			}
-			s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
-			err := s.Export(context.Background(), &inventory.Snapshot{})
-			if tc.wantError {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
-			require.Equal(t, tc.wantCalls, calls)
-			require.Equal(t, tc.wantEnroll, enrolls)
-			require.Equal(t, tc.wantJWT, state.jwt)
-		})
-	}
-}
-
-func TestBackendSinkUsesConcurrentlyRefreshedJWT(t *testing.T) {
-	state := &fakeState{baseURL: "https://example.com", jwt: "expired", agentUUID: "node-1"}
-	calls := 0
-	client := &fakeClient{upsertFn: func(jwt string) (*backendclient.NodeUpsertResponse, error) {
-		calls++
-		if calls == 1 {
-			require.Equal(t, "expired", jwt)
-			state.jwt = "already-refreshed"
-			return nil, &backendclient.HTTPStatusError{StatusCode: http.StatusUnauthorized}
-		}
-		require.Equal(t, "already-refreshed", jwt)
-		return &backendclient.NodeUpsertResponse{}, nil
-	}}
-	s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
-	require.NoError(t, s.Export(context.Background(), &inventory.Snapshot{}))
-	require.Equal(t, 2, calls)
-}
-
 func TestBackendSinkDoesNotRefreshForOtherErrors(t *testing.T) {
 	state := &fakeState{baseURL: "https://example.com", jwt: "valid", sak: "sak", agentUUID: "node-1"}
 	calls := 0
@@ -266,7 +185,7 @@ func TestBackendSinkDoesNotRefreshForOtherErrors(t *testing.T) {
 		t.Fatal("unexpected enrollment")
 		return "", nil
 	}}
-	s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
+	s := newTestBackendSink(t, state, func(string) (backendclient.Client, error) { return client, nil })
 	require.Error(t, s.Export(context.Background(), &inventory.Snapshot{}))
 	require.Equal(t, 1, calls)
 	require.Equal(t, "valid", state.jwt)
@@ -291,19 +210,18 @@ func TestBackendSinkRetriesRecoveryOnNextExport(t *testing.T) {
 			return "fresh", nil
 		},
 	}
-	s := &backendSink{state: state, clientFactory: func(string) (backendclient.Client, error) { return client, nil }}
+	s := newTestBackendSink(t, state, func(string) (backendclient.Client, error) { return client, nil })
 	require.Error(t, s.Export(context.Background(), &inventory.Snapshot{}))
 	require.Equal(t, "expired", state.jwt)
 	require.NoError(t, s.Export(context.Background(), &inventory.Snapshot{}))
-	require.Equal(t, "fresh", state.jwt)
+	token, err := s.auth.GetJWT(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "fresh", token)
 	require.Equal(t, 2, enrolls)
 }
 
 func TestBackendSinkExportNotReady(t *testing.T) {
-	s := &backendSink{
-		state:         &fakeState{},
-		clientFactory: backendclient.New,
-	}
+	s := newTestBackendSink(t, &fakeState{}, backendclient.New)
 
 	err := s.Export(context.Background(), &inventory.Snapshot{})
 	require.ErrorIs(t, err, inventory.ErrNotReady)
@@ -314,26 +232,17 @@ func TestBackendSinkExportErrors(t *testing.T) {
 	require.ErrorContains(t, err, "agent state")
 
 	err = (&backendSink{state: &fakeState{baseURL: "https://example.com", jwt: "jwt"}}).Export(context.Background(), &inventory.Snapshot{})
-	require.ErrorContains(t, err, "client factory")
+	require.ErrorContains(t, err, "authentication manager")
 
-	err = (&backendSink{
-		state:         &fakeState{err: errors.New("state error")},
-		clientFactory: backendclient.New,
-	}).Export(context.Background(), &inventory.Snapshot{})
+	err = (newTestBackendSink(t, &fakeState{err: errors.New("state error")}, backendclient.New)).Export(context.Background(), &inventory.Snapshot{})
 	require.ErrorContains(t, err, "state error")
 
-	err = (&backendSink{
-		state:         &fakeState{baseURL: "https://example.com", jwt: "jwt"},
-		clientFactory: backendclient.New,
-	}).Export(context.Background(), nil)
+	err = (newTestBackendSink(t, &fakeState{baseURL: "https://example.com", jwt: "jwt"}, backendclient.New)).Export(context.Background(), nil)
 	require.ErrorContains(t, err, "inventory snapshot")
 
-	err = (&backendSink{
-		state: &fakeState{baseURL: "https://example.com", jwt: "jwt", agentUUID: "node-1"},
-		clientFactory: func(string) (backendclient.Client, error) {
-			return nil, errors.New("client factory error")
-		},
-	}).Export(context.Background(), &inventory.Snapshot{})
+	err = (newTestBackendSink(t, &fakeState{baseURL: "https://example.com", jwt: "jwt", agentUUID: "node-1"}, func(string) (backendclient.Client, error) {
+		return nil, errors.New("client factory error")
+	})).Export(context.Background(), &inventory.Snapshot{})
 	require.ErrorContains(t, err, "create backend client")
 }
 
@@ -351,12 +260,9 @@ func TestBackendSinkExportUsesState(t *testing.T) {
 		computeZone: "zone-a",
 		enrolled:    enrollmentTime,
 	}
-	s := &backendSink{
-		state: state,
-		clientFactory: func(string) (backendclient.Client, error) {
-			return client, nil
-		},
-	}
+	s := newTestBackendSink(t, state, func(string) (backendclient.Client, error) {
+		return client, nil
+	})
 
 	err := s.Export(context.Background(), &inventory.Snapshot{
 		Hostname:  "host-a",
@@ -430,12 +336,9 @@ func TestBackendSinkExportAtomicallyPersistsChangedResolvedMembership(t *testing
 				NodeGroup:   tc.resolvedGroup,
 				ComputeZone: tc.resolvedZone,
 			}}
-			s := &backendSink{
-				state: state,
-				clientFactory: func(string) (backendclient.Client, error) {
-					return client, nil
-				},
-			}
+			s := newTestBackendSink(t, state, func(string) (backendclient.Client, error) {
+				return client, nil
+			})
 
 			err := s.Export(context.Background(), &inventory.Snapshot{})
 			require.NoError(t, err)
@@ -457,12 +360,9 @@ func TestBackendSinkExportClearsStateWhenResolvedMembershipIsEmpty(t *testing.T)
 		nodeGroup:   "stale-group",
 		computeZone: "stale-zone",
 	}
-	s := &backendSink{
-		state: state,
-		clientFactory: func(string) (backendclient.Client, error) {
-			return client, nil
-		},
-	}
+	s := newTestBackendSink(t, state, func(string) (backendclient.Client, error) {
+		return client, nil
+	})
 
 	err := s.Export(context.Background(), &inventory.Snapshot{
 		Hostname:  "host-a",
@@ -491,12 +391,9 @@ func TestBackendSinkExportReturnsResolvedMembershipPersistenceErrors(t *testing.
 		NodeGroup:   "resolved-group",
 		ComputeZone: "resolved-zone",
 	}}
-	s := &backendSink{
-		state: state,
-		clientFactory: func(string) (backendclient.Client, error) {
-			return client, nil
-		},
-	}
+	s := newTestBackendSink(t, state, func(string) (backendclient.Client, error) {
+		return client, nil
+	})
 
 	err := s.Export(context.Background(), &inventory.Snapshot{})
 	require.ErrorContains(t, err, "persist backend-resolved node placement")
@@ -511,17 +408,14 @@ func TestBackendSinkExportReturnsResolvedMembershipPersistenceErrors(t *testing.
 
 func TestBackendSinkExportEnrollmentTimeErrorIsNonFatal(t *testing.T) {
 	client := &fakeClient{}
-	s := &backendSink{
-		state: &fakeState{
-			baseURL:       "https://example.com",
-			jwt:           "jwt-token",
-			agentUUID:     "node-1",
-			enrollmentErr: errors.New("malformed enrollment timestamp"),
-		},
-		clientFactory: func(string) (backendclient.Client, error) {
-			return client, nil
-		},
-	}
+	s := newTestBackendSink(t, &fakeState{
+		baseURL:       "https://example.com",
+		jwt:           "jwt-token",
+		agentUUID:     "node-1",
+		enrollmentErr: errors.New("malformed enrollment timestamp"),
+	}, func(string) (backendclient.Client, error) {
+		return client, nil
+	})
 
 	err := s.Export(context.Background(), &inventory.Snapshot{
 		Hostname:  "host-a",
@@ -541,12 +435,9 @@ func TestBackendSinkExportOptionalMetadataErrorsAreNonFatal(t *testing.T) {
 		nodeGroupErr: errors.New("failed to read nodegroup"),
 		computeErr:   errors.New("failed to read compute zone"),
 	}
-	s := &backendSink{
-		state: state,
-		clientFactory: func(string) (backendclient.Client, error) {
-			return client, nil
-		},
-	}
+	s := newTestBackendSink(t, state, func(string) (backendclient.Client, error) {
+		return client, nil
+	})
 
 	err := s.Export(context.Background(), &inventory.Snapshot{
 		Hostname:  "host-a",
@@ -563,16 +454,13 @@ func TestBackendSinkExportOptionalMetadataErrorsAreNonFatal(t *testing.T) {
 
 func TestBackendSinkValidationDoesNotBlockExport(t *testing.T) {
 	client := &fakeClient{}
-	s := &backendSink{
-		state: &fakeState{
-			baseURL:   "https://example.com",
-			jwt:       "jwt-token",
-			agentUUID: "node-1",
-		},
-		clientFactory: func(string) (backendclient.Client, error) {
-			return client, nil
-		},
-	}
+	s := newTestBackendSink(t, &fakeState{
+		baseURL:   "https://example.com",
+		jwt:       "jwt-token",
+		agentUUID: "node-1",
+	}, func(string) (backendclient.Client, error) {
+		return client, nil
+	})
 
 	err := s.Export(context.Background(), &inventory.Snapshot{
 		Hostname:  "host-a",
@@ -589,4 +477,20 @@ func TestBackendSinkValidationDoesNotBlockExport(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, client.req)
 	require.Equal(t, int64(-1), client.req.Resources.DiskInfo.BlockDevices[0].Size)
+}
+
+func (f *fakeState) GetEnrollment(context.Context) (agentstate.Enrollment, error) {
+	sak := f.sak
+	if sak == "" && f.jwt != "" {
+		sak = "test-sak"
+	}
+	return agentstate.Enrollment{BaseURL: f.baseURL, SAK: sak}, f.err
+}
+func newTestBackendSink(t *testing.T, state *fakeState, factory backendauth.ClientFactory) *backendSink {
+	t.Helper()
+	auth := backendauth.New(state.GetEnrollment, factory)
+	if state.jwt != "" && state.err == nil {
+		require.NoError(t, auth.Seed(context.Background(), state.jwt))
+	}
+	return &backendSink{state: state, auth: auth}
 }

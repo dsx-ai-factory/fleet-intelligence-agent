@@ -46,8 +46,6 @@ func TestSQLiteStateRoundTrip(t *testing.T) {
 
 	err := state.SetBackendBaseURL(ctx, "https://backend.example.com")
 	require.NoError(t, err)
-	err = state.SetJWT(ctx, "jwt-token")
-	require.NoError(t, err)
 	err = state.SetSAK(ctx, "sak-token")
 	require.NoError(t, err)
 	err = state.SetAgentUUID(ctx, "node-1")
@@ -64,11 +62,6 @@ func TestSQLiteStateRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, "https://backend.example.com", value)
-
-	value, ok, err = state.GetJWT(ctx)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, "jwt-token", value)
 
 	value, ok, err = state.GetSAK(ctx)
 	require.NoError(t, err)
@@ -111,7 +104,7 @@ func TestSQLiteStateMissingValue(t *testing.T) {
 	ctx := context.Background()
 	state := newTestSQLiteState(t)
 
-	err := state.SetJWT(ctx, "jwt-token")
+	err := state.SetSAK(ctx, "sak-token")
 	require.NoError(t, err)
 
 	value, ok, err := state.GetBackendBaseURL(ctx)
@@ -232,7 +225,6 @@ func TestSQLiteStateMissingMetadataTableIsTreatedAsAbsent(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	for _, get := range []func(context.Context) (string, bool, error){
-		state.GetJWT,
 		state.GetSAK,
 		state.GetAgentUUID,
 		state.GetNodeGroup,
@@ -309,10 +301,10 @@ func TestSQLiteStateStateFileErrors(t *testing.T) {
 		},
 	}
 
-	_, _, err := state.GetJWT(context.Background())
+	_, _, err := state.GetSAK(context.Background())
 	require.ErrorIs(t, err, boom)
 
-	err = state.SetJWT(context.Background(), "jwt-token")
+	err = state.SetSAK(context.Background(), "sak-token")
 	require.ErrorIs(t, err, boom)
 }
 
@@ -371,4 +363,36 @@ func TestSQLiteStateAgentUUIDUsesPersistedLegacyKey(t *testing.T) {
 	var aliases int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM gpud_metadata WHERE key = 'agent_uuid'`).Scan(&aliases))
 	require.Zero(t, aliases, "renaming accessors must not introduce a second persisted identity")
+}
+
+func TestEnrollmentMigrationPreservesCredentialsAndIdentity(t *testing.T) {
+	ctx := context.Background()
+	state := newTestSQLiteState(t)
+	require.NoError(t, state.SetSAK(ctx, "sak"))
+	require.NoError(t, state.SetAgentUUID(ctx, "node"))
+	require.NoError(t, state.SetNodePlacement(ctx, "group", "zone"))
+	require.NoError(t, state.SetEnrollmentTime(ctx, time.Unix(100, 0).UTC()))
+	require.NoError(t, state.setMetadata(ctx, "metrics_endpoint", "https://backend.example.com/api/v1/health/metrics"))
+	require.NoError(t, state.setMetadata(ctx, pkgmetadata.MetadataKeyToken, "old-jwt"))
+	file, err := state.stateFileFn()
+	require.NoError(t, err)
+	db, err := sqlite.Open(file)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, RemovePersistedJWT(ctx, db))
+	require.NoError(t, RemovePersistedJWT(ctx, db))
+	var count int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken).Scan(&count))
+	require.Zero(t, count)
+	enrollment, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Equal(t, Enrollment{BaseURL: "https://backend.example.com", SAK: "sak", Revision: time.Unix(100, 0).UTC().Format(time.RFC3339Nano)}, enrollment)
+	node, ok, err := state.GetAgentUUID(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "node", node)
+	group, _, zone, _, err := state.GetNodePlacement(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "group", group)
+	require.Equal(t, "zone", zone)
 }

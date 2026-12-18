@@ -18,12 +18,13 @@ package attestation
 
 import (
 	"context"
-	"errors"
 	"time"
+
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendauth"
 )
 
 // ErrNotEnrolled indicates attestation cannot run yet because the agent is not enrolled.
-var ErrNotEnrolled = errors.New("agent not enrolled")
+var ErrNotEnrolled = backendauth.ErrNotEnrolled
 
 // Result is the agent-owned attestation state model for the new backend sync loop.
 type Result struct {
@@ -51,9 +52,9 @@ type EvidenceItem struct {
 	Version       string `json:"version"`
 }
 
-// NonceProvider retrieves a backend nonce for the reporting agent.
+// NonceProvider retrieves a nonce and timestamp. Shared authentication handles JWT updates.
 type NonceProvider interface {
-	GetNonce(ctx context.Context, agentUUID, jwt string) (nonce string, refreshTS time.Time, refreshedJWT string, err error)
+	GetNonce(ctx context.Context, agentUUID, jwt string) (nonce string, refreshTS time.Time, err error)
 }
 
 // EvidenceCollector collects attestation evidence from local tooling.

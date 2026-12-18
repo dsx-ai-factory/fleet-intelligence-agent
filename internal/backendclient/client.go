@@ -46,6 +46,32 @@ type Client interface {
 	SubmitAttestation(ctx context.Context, agentUUID string, req *AttestationRequest, jwt string) error
 }
 
+type jwtRefreshKey struct{}
+
+// WithJWTRefresh registers a callback in a derived context; registration does
+// not refresh a token. The backend client invokes it after receiving a JWT in a
+// successful response header or nonce JSON body. The callback also receives the
+// request's JWT so it can reject stale updates. Enrollment responses are excluded
+// because their bearer credential is a service key.
+func WithJWTRefresh(ctx context.Context, handler func(context.Context, string, string) error) context.Context {
+	return context.WithValue(ctx, jwtRefreshKey{}, handler)
+}
+
+// notifyJWTRefresh passes an already-received JWT to the callback in ctx.
+// Shared authentication uses that callback to save it only if the stored JWT
+// still matches requestJWT. This function does not request a new JWT.
+func notifyJWTRefresh(ctx context.Context, requestJWT, refreshedJWT string) error {
+	if refreshedJWT == "" || refreshedJWT == requestJWT {
+		return nil
+	}
+	if handler, ok := ctx.Value(jwtRefreshKey{}).(func(context.Context, string, string) error); ok && handler != nil {
+		if err := handler(ctx, requestJWT, refreshedJWT); err != nil {
+			return fmt.Errorf("persist backend JWT refresh: %w", err)
+		}
+	}
+	return nil
+}
+
 type client struct {
 	httpClient *http.Client
 	baseURL    *url.URL
@@ -138,6 +164,12 @@ func (c *client) GetNonce(ctx context.Context, agentUUID string, jwt string) (*N
 	if resp.Nonce == "" {
 		return nil, fmt.Errorf("nonce response missing nonce field")
 	}
+	// Nonce responses may also carry a refreshed JWT in JSON. Send it through
+	// the same auth handler as headers; that handler rejects stale updates,
+	// including a body token superseded by this response's header refresh.
+	if err := notifyJWTRefresh(ctx, jwt, resp.JWTAssertion); err != nil {
+		return nil, err
+	}
 	return &resp, nil
 }
 
@@ -189,6 +221,12 @@ func (c *client) doJSON(ctx context.Context, method string, pathElems []string, 
 		return fmt.Errorf("failed to make backend request: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && pathElems[len(pathElems)-1] != "enroll" {
+		if err := notifyJWTRefresh(ctx, bearerToken, resp.Header.Get("jwt_assertion")); err != nil {
+			return err
+		}
+	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 	if err != nil {
