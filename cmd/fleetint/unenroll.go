@@ -71,6 +71,7 @@ func removeEnrollmentMetadata(ctx context.Context, dbRW *sql.DB) error {
 		agentstate.MetadataKeySAKToken,
 		agentstate.MetadataKeyBackendBaseURL,
 		agentstate.MetadataKeyEnrolledAt,
+		agentstate.MetadataKeyEnrollmentRevision,
 		agentstate.MetadataKeyNodeGroup,
 		agentstate.MetadataKeyComputeZone,
 		"enroll_endpoint",

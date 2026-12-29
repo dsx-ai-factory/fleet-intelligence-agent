@@ -112,19 +112,19 @@ flowchart TD
 
 ## Backend authentication and JWT recovery
 
-Inventory, nonce, attestation, and direct telemetry share one thread-safe,
-in-memory authentication manager. SQLite stores the service access key (SAK),
-backend endpoint, enrollment revision, and node identity; it does not store JWTs.
-On upgrade, the daemon removes the old persisted JWT without changing identity
-or enrollment configuration. The SAK remains sensitive and requires the same
-state-file protections as before.
+Inventory, nonce, attestation, and direct telemetry share one thread-safe
+authentication manager. SQLite stores the service access key (SAK), JWT, backend
+endpoint, enrollment revision, and node identity. Both the SAK and JWT require
+state-file protections.
 
-On first use after startup, the manager exchanges the SAK at `/v1/agent/enroll`
-for a JWT. Successful responses can refresh that JWT through the `jwt_assertion`
-header or the nonce response's `jwtAssertion` JSON field. Headers take precedence
-when both are present. Refreshes are accepted only if the session still contains
-the JWT used by that request, so a late response cannot replace another accepted
-refresh. JWTs are never copied back into SQLite.
+On first use after startup, the manager reuses the persisted JWT. If none exists,
+it exchanges the SAK at `/v1/agent/enroll` for a JWT. Successful responses can
+refresh that JWT through the `jwt_assertion` header or the nonce response's
+`jwtAssertion` JSON field. Headers take precedence when both are present.
+Refreshes are accepted only if the session still contains the JWT used by that
+request, so a late response cannot replace another accepted refresh. Accepted
+JWTs are saved under the existing SQLite `token` metadata key. A persistence
+failure is logged; the token remains usable in memory.
 
 On HTTP `401`, the manager reuses a concurrently refreshed token or exchanges
 the SAK and retries once. Concurrent acquisition and recovery share the same
@@ -133,14 +133,22 @@ independent call may retry. Each caller may cancel its own wait, and the exchang
 is canceled when no callers remain. A 401 replay stays within the original
 enrollment; if enrollment changes, the workflow returns an error so a later run
 can rebuild its payload. Other HTTP errors, including `403`, do not trigger re-enrollment.
-The recovered JWT stays in memory even if the replay fails or is canceled.
+The recovered JWT is saved before replay, so it survives a failed replay.
 Metrics and logs use the same manager, so a refresh from one signal is available
 to the next signal and to API workflows immediately.
 
 An endpoint, SAK, or enrollment revision change starts a new session; unenrollment
 clears the active session. Old in-flight responses update only their old session.
-The enrollment CLI retains its initial JWT in memory for its best-effort inventory
-sync. After a process restart, the agent obtains a new JWT using the stored SAK.
+Metadata edits that change the effective enrollment atomically delete the saved
+JWT and advance its revision; unchanged enrollment settings preserve the JWT.
+The revision includes a fresh managed identifier, separate from the editable
+`enrolled_at` timestamp, so restoring an earlier timestamp cannot revive an old
+session. Legacy state uses its timestamp until the next enrollment change.
+The enrollment CLI atomically saves its initial JWT with the enrollment
+configuration before its best-effort inventory sync. Late responses cannot
+overwrite a changed enrollment's persisted JWT. A saved JWT lets a restarted
+agent continue without a valid SAK while the backend accepts and renews that JWT.
+If it expires or is rejected, recovery requires a valid SAK.
 JWT-to-JWT renewal remains supported for compatibility with the current backend;
 requiring the SAK for every renewal is a separate backend protocol change.
 

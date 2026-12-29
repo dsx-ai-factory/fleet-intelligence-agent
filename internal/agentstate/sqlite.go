@@ -25,6 +25,7 @@ import (
 
 	pkgmetadata "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metadata"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/sqlite"
+	"github.com/google/uuid"
 	sqlite3 "github.com/mattn/go-sqlite3"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
@@ -121,24 +122,47 @@ func (s *sqliteState) GetEnrollment(ctx context.Context) (Enrollment, error) {
 // ReadEnrollment reads credentials in one SQLite snapshot, including metadata
 // written by older agents that stored only endpoint-specific URLs.
 func ReadEnrollment(ctx context.Context, db *sql.DB) (Enrollment, error) {
-	rows, err := db.QueryContext(ctx, `SELECT key, value FROM gpud_metadata
- WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint')`)
+	return readEnrollment(ctx, db)
+}
+
+func readEnrollment(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (Enrollment, error) {
+	values, err := readEnrollmentMetadata(ctx, db)
 	if err != nil {
 		return Enrollment{}, err
+	}
+	return enrollmentFromMetadata(values), nil
+}
+
+func readEnrollmentMetadata(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT key, value FROM gpud_metadata
+ WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enrollment_revision', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint', 'token')`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	values := make(map[string]string)
 	for rows.Next() {
 		var key, value string
 		if err := rows.Scan(&key, &value); err != nil {
-			return Enrollment{}, err
+			return nil, err
 		}
 		values[key] = value
 	}
 	if err := rows.Err(); err != nil {
-		return Enrollment{}, err
+		return nil, err
 	}
-	enrollment := Enrollment{SAK: values[MetadataKeySAKToken], Revision: values[MetadataKeyEnrolledAt]}
+	return values, nil
+}
+
+func enrollmentFromMetadata(values map[string]string) Enrollment {
+	enrollment := Enrollment{SAK: values[MetadataKeySAKToken], Revision: values[MetadataKeyEnrolledAt], JWT: values[pkgmetadata.MetadataKeyToken]}
+	if revision := values[MetadataKeyEnrollmentRevision]; revision != "" {
+		enrollment.Revision = revision + ":" + enrollment.Revision
+	}
 	for _, key := range []string{MetadataKeyBackendBaseURL, "enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint"} {
 		if raw := values[key]; raw != "" {
 			if base, err := endpoint.DeriveBackendBaseURL(raw); err == nil {
@@ -147,17 +171,84 @@ func ReadEnrollment(ctx context.Context, db *sql.DB) (Enrollment, error) {
 			}
 		}
 	}
-	return enrollment, nil
+	return enrollment
 }
 
-// RemovePersistedJWT migrates old state without changing identity or credentials.
-func RemovePersistedJWT(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken)
-	return err
+// SaveJWT cannot let a late response overwrite a newer enrollment's token.
+func (s *sqliteState) SaveJWT(ctx context.Context, enrollment Enrollment, jwt string) error {
+	db, err := s.openReadWrite()
+	if err != nil {
+		return err
+	}
+	defer s.close(db)
+	if err := s.securePermissions(); err != nil {
+		return fmt.Errorf("secure state file permissions: %w", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := readEnrollment(ctx, tx)
+	if err != nil {
+		return err
+	}
+	current.JWT, enrollment.JWT = "", ""
+	if current != enrollment {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, pkgmetadata.MetadataKeyToken, jwt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *sqliteState) GetSAK(ctx context.Context) (string, bool, error) {
 	return s.getMetadata(ctx, MetadataKeySAKToken)
+}
+
+// UpdateMetadata invalidates the saved JWT atomically when an enrollment input
+// changes its effective identity. Unrelated and no-op updates preserve the JWT.
+func UpdateMetadata(ctx context.Context, db *sql.DB, key, value string) error {
+	switch key {
+	case MetadataKeyEnrollmentRevision:
+		return errors.New("enrollment revision is managed automatically")
+	case MetadataKeyBackendBaseURL, MetadataKeySAKToken, MetadataKeyEnrolledAt,
+		"enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint":
+	default:
+		return pkgmetadata.SetMetadata(ctx, db, key, value)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	values, err := readEnrollmentMetadata(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if previous, exists := values[key]; exists && previous == value {
+		return nil
+	}
+	before := enrollmentFromMetadata(values)
+	values[key] = value
+	after := enrollmentFromMetadata(values)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+		return err
+	}
+	if before != after {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken); err != nil {
+			return err
+		}
+		// The editable enrollment timestamp must not be able to revive a snapshot.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, MetadataKeyEnrollmentRevision, uuid.NewString()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *sqliteState) SetSAK(ctx context.Context, value string) error {
@@ -404,7 +495,7 @@ func (s *sqliteState) setMetadata(ctx context.Context, key, value string) error 
 	if err := pkgmetadata.CreateTableMetadata(ctx, db); err != nil {
 		return fmt.Errorf("create metadata table: %w", err)
 	}
-	if err := pkgmetadata.SetMetadata(ctx, db, key, value); err != nil {
+	if err := UpdateMetadata(ctx, db, key, value); err != nil {
 		return fmt.Errorf("set metadata %q: %w", key, err)
 	}
 	return nil

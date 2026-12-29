@@ -51,6 +51,8 @@ type fakeState struct {
 	err               error
 }
 
+func (f *fakeState) SaveJWT(context.Context, agentstate.Enrollment, string) error { return nil }
+
 func (f *fakeState) GetBackendBaseURL(context.Context) (string, bool, error) {
 	if f.err != nil {
 		return "", false, f.err

@@ -29,6 +29,7 @@ import (
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/sqlite"
 	"github.com/urfave/cli"
 
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/cmdutil"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
 )
@@ -83,7 +84,7 @@ func metadataCommand(cliContext *cli.Context) error {
 		return nil
 	}
 	if setKey == pkgmetadata.MetadataKeyToken {
-		return fmt.Errorf("JWTs are managed in memory; use fleetint enroll to configure credentials")
+		return fmt.Errorf("JWTs are managed automatically; use fleetint enroll to configure credentials")
 	}
 	// Both names address one persisted value, including on older installations.
 	if setKey == "agent_uuid" {
@@ -107,7 +108,7 @@ func metadataCommand(cliContext *cli.Context) error {
 	log.Logger.Debugw("successfully opened state file for writing")
 
 	log.Logger.Debugw("deleting metadata data")
-	if err := pkgmetadata.SetMetadata(rootCtx, dbRW, setKey, setValue); err != nil {
+	if err := agentstate.UpdateMetadata(rootCtx, dbRW, setKey, setValue); err != nil {
 		return fmt.Errorf("failed to update metadata: %w", err)
 	}
 	if err := config.SecureStateFilePermissions(stateFile); err != nil {

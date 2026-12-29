@@ -365,28 +365,28 @@ func TestSQLiteStateAgentUUIDUsesPersistedLegacyKey(t *testing.T) {
 	require.Zero(t, aliases, "renaming accessors must not introduce a second persisted identity")
 }
 
-func TestEnrollmentMigrationPreservesCredentialsAndIdentity(t *testing.T) {
+func TestEnrollmentSnapshotPreservesLegacyJWTAndIdentity(t *testing.T) {
 	ctx := context.Background()
 	state := newTestSQLiteState(t)
-	require.NoError(t, state.SetSAK(ctx, "sak"))
-	require.NoError(t, state.SetAgentUUID(ctx, "node"))
-	require.NoError(t, state.SetNodePlacement(ctx, "group", "zone"))
-	require.NoError(t, state.SetEnrollmentTime(ctx, time.Unix(100, 0).UTC()))
-	require.NoError(t, state.setMetadata(ctx, "metrics_endpoint", "https://backend.example.com/api/v1/health/metrics"))
-	require.NoError(t, state.setMetadata(ctx, pkgmetadata.MetadataKeyToken, "old-jwt"))
 	file, err := state.stateFileFn()
 	require.NoError(t, err)
 	db, err := sqlite.Open(file)
 	require.NoError(t, err)
 	defer db.Close()
-	require.NoError(t, RemovePersistedJWT(ctx, db))
-	require.NoError(t, RemovePersistedJWT(ctx, db))
-	var count int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken).Scan(&count))
-	require.Zero(t, count)
+	require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
+	// Seed old-format state directly, without a managed revision identifier.
+	for key, value := range map[string]string{
+		MetadataKeySAKToken: "sak", pkgmetadata.MetadataKeyMachineID: "node",
+		MetadataKeyNodeGroup: "group", MetadataKeyComputeZone: "zone",
+		MetadataKeyEnrolledAt:        time.Unix(100, 0).UTC().Format(time.RFC3339Nano),
+		"metrics_endpoint":           "https://backend.example.com/api/v1/health/metrics",
+		pkgmetadata.MetadataKeyToken: "old-jwt",
+	} {
+		require.NoError(t, pkgmetadata.SetMetadata(ctx, db, key, value))
+	}
 	enrollment, err := state.GetEnrollment(ctx)
 	require.NoError(t, err)
-	require.Equal(t, Enrollment{BaseURL: "https://backend.example.com", SAK: "sak", Revision: time.Unix(100, 0).UTC().Format(time.RFC3339Nano)}, enrollment)
+	require.Equal(t, Enrollment{BaseURL: "https://backend.example.com", SAK: "sak", Revision: time.Unix(100, 0).UTC().Format(time.RFC3339Nano), JWT: "old-jwt"}, enrollment)
 	node, ok, err := state.GetAgentUUID(ctx)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -395,4 +395,147 @@ func TestEnrollmentMigrationPreservesCredentialsAndIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "group", group)
 	require.Equal(t, "zone", zone)
+}
+
+func TestMetadataUpdatesInvalidateOnlyChangedEnrollmentJWT(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpointKey, updateKey, value string
+		invalidate                          bool
+	}{
+		{"backend", MetadataKeyBackendBaseURL, MetadataKeyBackendBaseURL, "https://other.example.com", true},
+		{"SAK", MetadataKeyBackendBaseURL, MetadataKeySAKToken, "new-sak", true},
+		{"revision", MetadataKeyBackendBaseURL, MetadataKeyEnrolledAt, "new-revision", true},
+		{"legacy enroll", "enroll_endpoint", "enroll_endpoint", "https://other.example.com/enroll", true},
+		{"legacy metrics", "metrics_endpoint", "metrics_endpoint", "https://other.example.com/metrics", true},
+		{"legacy logs", "logs_endpoint", "logs_endpoint", "https://other.example.com/logs", true},
+		{"legacy nonce", "nonce_endpoint", "nonce_endpoint", "https://other.example.com/nonce", true},
+		{"unchanged SAK", MetadataKeyBackendBaseURL, MetadataKeySAKToken, "sak", false},
+		{"equivalent endpoint", MetadataKeyBackendBaseURL, MetadataKeyBackendBaseURL, "https://backend.example.com/", false},
+		{"unrelated metadata", MetadataKeyBackendBaseURL, MetadataKeyNodeGroup, "group", false},
+		{"inactive legacy endpoint", MetadataKeyBackendBaseURL, "metrics_endpoint", "https://other.example.com/metrics", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			state := newTestSQLiteState(t)
+			path, err := state.stateFileFn()
+			require.NoError(t, err)
+			db, err := sqlite.Open(path)
+			require.NoError(t, err)
+			defer db.Close()
+			require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
+			for key, value := range map[string]string{tc.endpointKey: "https://backend.example.com", MetadataKeySAKToken: "sak", MetadataKeyEnrolledAt: "original-revision", pkgmetadata.MetadataKeyToken: "original-jwt"} {
+				require.NoError(t, pkgmetadata.SetMetadata(ctx, db, key, value))
+			}
+			before, err := state.GetEnrollment(ctx)
+			require.NoError(t, err)
+			require.NoError(t, UpdateMetadata(ctx, db, tc.updateKey, tc.value))
+			after, err := state.GetEnrollment(ctx)
+			require.NoError(t, err)
+			if tc.invalidate {
+				require.Empty(t, after.JWT)
+				require.NotEqual(t, before.Revision, after.Revision)
+				// An already-running old session cannot put its token back.
+				require.NoError(t, state.SaveJWT(ctx, before, "late-jwt"))
+				after, err = state.GetEnrollment(ctx)
+				require.NoError(t, err)
+				require.Empty(t, after.JWT)
+			} else {
+				require.Equal(t, before, after)
+			}
+		})
+	}
+}
+
+func TestMetadataEnrollmentUpdateRollsBackWhenInvalidationFails(t *testing.T) {
+	ctx := context.Background()
+	state := newTestSQLiteState(t)
+	require.NoError(t, state.SetBackendBaseURL(ctx, "https://backend.example.com"))
+	require.NoError(t, state.SetSAK(ctx, "sak"))
+	before, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.NoError(t, state.SaveJWT(ctx, before, "saved-jwt"))
+	before, err = state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	path, err := state.stateFileFn()
+	require.NoError(t, err)
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER reject_token_delete BEFORE DELETE ON gpud_metadata
+ WHEN OLD.key = 'token' BEGIN SELECT RAISE(ABORT, 'cannot delete token'); END`)
+	require.NoError(t, err)
+	require.Error(t, UpdateMetadata(ctx, db, MetadataKeySAKToken, "new-sak"))
+	after, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
+func TestMetadataNoOpDoesNotWrite(t *testing.T) {
+	ctx := context.Background()
+	state := newTestSQLiteState(t)
+	require.NoError(t, state.SetSAK(ctx, "sak"))
+	path, err := state.stateFileFn()
+	require.NoError(t, err)
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer db.Close()
+	var before, after int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&before))
+	require.NoError(t, UpdateMetadata(ctx, db, MetadataKeySAKToken, "sak"))
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&after))
+	require.Equal(t, before, after, "writing an identical enrollment value should not modify the database")
+}
+
+func TestEnrollmentTimestampRevertRejectsLateJWT(t *testing.T) {
+	ctx := context.Background()
+	state := newTestSQLiteState(t)
+	require.NoError(t, state.SetBackendBaseURL(ctx, "https://backend.example.com"))
+	require.NoError(t, state.SetSAK(ctx, "sak"))
+	originalTime := time.Unix(100, 0).UTC()
+	require.NoError(t, state.SetEnrollmentTime(ctx, originalTime))
+	original, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.NoError(t, state.SaveJWT(ctx, original, "original-jwt"))
+	path, err := state.stateFileFn()
+	require.NoError(t, err)
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, UpdateMetadata(ctx, db, MetadataKeyEnrolledAt, time.Unix(200, 0).UTC().Format(time.RFC3339Nano)))
+	changed, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Empty(t, changed.JWT)
+	require.NoError(t, state.SaveJWT(ctx, changed, "changed-jwt"))
+	require.NoError(t, UpdateMetadata(ctx, db, MetadataKeyEnrolledAt, originalTime.Format(time.RFC3339Nano)))
+	reverted, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Empty(t, reverted.JWT)
+	require.NoError(t, state.SaveJWT(ctx, original, "late-original-jwt"))
+	require.NoError(t, state.SaveJWT(ctx, changed, "late-changed-jwt"))
+	saved, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Empty(t, saved.JWT, "reverting enrolled_at must not let an old snapshot restore its JWT")
+	require.NotEqual(t, original.Revision, saved.Revision)
+	require.NotEqual(t, changed.Revision, saved.Revision)
+	storedTime, ok, err := state.GetEnrollmentTime(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, originalTime, storedTime, "the editable timestamp must retain the operator's value")
+}
+
+func TestEnrollmentRevisionCannotBeEdited(t *testing.T) {
+	ctx := context.Background()
+	state := newTestSQLiteState(t)
+	require.NoError(t, state.SetSAK(ctx, "sak"))
+	before, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	path, err := state.stateFileFn()
+	require.NoError(t, err)
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer db.Close()
+	require.Error(t, UpdateMetadata(ctx, db, MetadataKeyEnrollmentRevision, "previous-revision"))
+	after, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }

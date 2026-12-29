@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package backendauth owns the enrolled agent's in-memory authentication session.
+// Package backendauth owns the enrolled agent's shared authentication session.
 package backendauth
 
 import (
@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/log"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/backendclient"
@@ -37,11 +39,15 @@ var ErrEnrollmentChanged = errors.New("agent enrollment changed during request")
 type ClientFactory func(string) (backendclient.Client, error)
 type EnrollmentSource func(context.Context) (agentstate.Enrollment, error)
 
-// Manager is shared by all backend workflows in one agent process. Only the
-// enrollment configuration is persisted; issued JWTs live in session memory.
+type jwtStore interface {
+	SaveJWT(context.Context, agentstate.Enrollment, string) error
+}
+
+// Manager is shared by all backend workflows in one agent process.
 type Manager struct {
 	source      EnrollmentSource
 	factory     ClientFactory
+	store       jwtStore
 	sessionLock chan struct{}
 	active      *session
 }
@@ -59,6 +65,13 @@ func New(source EnrollmentSource, factories ...ClientFactory) *Manager {
 		factory = factories[0]
 	}
 	return &Manager{source: source, factory: factory, sessionLock: make(chan struct{}, 1)}
+}
+
+// NewWithState restores the saved JWT and persists accepted token updates.
+func NewWithState(state agentstate.State, factories ...ClientFactory) *Manager {
+	m := New(state.GetEnrollment, factories...)
+	m.store = state
+	return m
 }
 
 func (m *Manager) getSession(ctx context.Context) (*session, error) {
@@ -86,8 +99,10 @@ func (m *Manager) getSession(ctx context.Context) (*session, error) {
 		return nil, fmt.Errorf("invalid enrollment endpoint: %w", err)
 	}
 	enrollment.BaseURL = strings.TrimRight(baseURL, "/")
+	jwt := enrollment.JWT
+	enrollment.JWT = "" // Token refreshes do not change the enrollment identity.
 	if m.active == nil || m.active.enrollment != enrollment {
-		m.active = &session{enrollment: enrollment}
+		m.active = &session{enrollment: enrollment, jwt: jwt}
 	}
 	return m.active, nil
 }
@@ -98,14 +113,24 @@ func (s *session) currentJWT() string {
 	return s.jwt
 }
 
-func (s *session) observe(requestJWT, refreshedJWT string) {
+func (m *Manager) observe(ctx context.Context, s *session, requestJWT, refreshedJWT string) {
 	if refreshedJWT == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.jwt == requestJWT {
-		s.jwt = refreshedJWT
+		m.setJWT(ctx, s, refreshedJWT)
+	}
+}
+
+// Caller holds s.mu so token updates reach disk in the same order as memory.
+func (m *Manager) setJWT(ctx context.Context, s *session, jwt string) {
+	s.jwt = jwt
+	if m.store != nil {
+		if err := m.store.SaveJWT(ctx, s.enrollment, jwt); err != nil {
+			log.Logger.Warnw("Failed to persist agent JWT", "error", err)
+		}
 	}
 }
 
@@ -215,7 +240,7 @@ func (m *Manager) acquireToken(ctx context.Context, s *session, rejected string)
 	if jwt == "" {
 		return "", errors.New("enrollment returned an empty JWT")
 	}
-	s.jwt = jwt
+	m.setJWT(ctx, s, jwt)
 	return s.jwt, nil
 }
 
@@ -232,8 +257,8 @@ func (m *Manager) BackendBaseURL(ctx context.Context) (string, bool, error) {
 	return s.enrollment.BaseURL, true, nil
 }
 
-// GetJWT obtains a JWT on demand, including after restart. Persisted JWTs are
-// never loaded. A changed SAK, endpoint, or enrollment revision starts a session.
+// GetJWT reuses the saved JWT after restart or acquires one when none is stored.
+// A changed SAK, endpoint, or enrollment revision starts a session.
 func (m *Manager) GetJWT(ctx context.Context) (string, error) {
 	s, err := m.getSession(ctx)
 	if err != nil {
@@ -252,13 +277,13 @@ func (m *Manager) Seed(ctx context.Context, jwt string) error {
 		return err
 	}
 	s.mu.Lock()
-	s.jwt = jwt
+	m.setJWT(ctx, s, jwt)
 	s.mu.Unlock()
 	return nil
 }
 
 // Request uses the same session for inventory, nonce, and attestation. Both
-// response carriers update memory, and a 401 is recovered and replayed once.
+// response carriers update the shared token, and a 401 is recovered and replayed once.
 func (m *Manager) Request(ctx context.Context, request func(context.Context, backendclient.Client, string) error) error {
 	s, err := m.getSession(ctx)
 	if err != nil {
@@ -277,8 +302,8 @@ func (m *Manager) Request(ctx context.Context, request func(context.Context, bac
 			return fmt.Errorf("create backend client: %w", err)
 		}
 		requestSession := s
-		requestCtx := backendclient.WithJWTRefresh(ctx, func(_ context.Context, used, fresh string) error {
-			requestSession.observe(used, fresh)
+		requestCtx := backendclient.WithJWTRefresh(ctx, func(ctx context.Context, used, fresh string) error {
+			m.observe(ctx, requestSession, used, fresh)
 			return nil
 		})
 		err = request(requestCtx, client, jwt)

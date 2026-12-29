@@ -22,19 +22,22 @@ import (
 )
 
 const (
-	MetadataKeyBackendBaseURL = "backend_base_url"
-	MetadataKeySAKToken       = "sak_token"
-	MetadataKeyEnrolledAt     = "enrolled_at"
-	MetadataKeyNodeGroup      = "node_group"
-	MetadataKeyComputeZone    = "compute_zone"
+	MetadataKeyBackendBaseURL     = "backend_base_url"
+	MetadataKeySAKToken           = "sak_token"
+	MetadataKeyEnrolledAt         = "enrolled_at"
+	MetadataKeyEnrollmentRevision = "enrollment_revision"
+	MetadataKeyNodeGroup          = "node_group"
+	MetadataKeyComputeZone        = "compute_zone"
 )
 
-// Enrollment is an atomic snapshot of persisted credentials. Revision changes
-// even when re-enrollment uses the same endpoint and SAK. It contains no JWT.
+// Enrollment is an atomic snapshot of persisted credentials. Revision combines
+// the managed generation with enrolled_at, falling back to enrolled_at for legacy
+// state. It changes even when re-enrollment uses the same endpoint and SAK.
 type Enrollment struct {
 	BaseURL  string
 	SAK      string
 	Revision string
+	JWT      string
 }
 
 // State provides local persisted metadata/state access for backend workflows.
@@ -43,6 +46,8 @@ type State interface {
 	SetBackendBaseURL(ctx context.Context, value string) error
 
 	GetEnrollment(ctx context.Context) (Enrollment, error)
+	// SaveJWT updates the legacy token key only if the enrollment still matches.
+	SaveJWT(ctx context.Context, enrollment Enrollment, jwt string) error
 
 	GetSAK(ctx context.Context) (value string, ok bool, err error)
 	SetSAK(ctx context.Context, value string) error
