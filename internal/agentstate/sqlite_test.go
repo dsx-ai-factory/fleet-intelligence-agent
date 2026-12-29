@@ -371,8 +371,8 @@ func TestEnrollmentSnapshotPreservesLegacyJWTAndIdentity(t *testing.T) {
 	require.NoError(t, state.SetSAK(ctx, "sak"))
 	require.NoError(t, state.SetAgentUUID(ctx, "node"))
 	require.NoError(t, state.SetNodePlacement(ctx, "group", "zone"))
-	require.NoError(t, state.SetEnrollmentTime(ctx, time.Unix(100, 0).UTC()))
 	require.NoError(t, state.setMetadata(ctx, "metrics_endpoint", "https://backend.example.com/api/v1/health/metrics"))
+	require.NoError(t, state.SetEnrollmentTime(ctx, time.Unix(100, 0).UTC()))
 	require.NoError(t, state.setMetadata(ctx, pkgmetadata.MetadataKeyToken, "old-jwt"))
 	file, err := state.stateFileFn()
 	require.NoError(t, err)
@@ -390,4 +390,77 @@ func TestEnrollmentSnapshotPreservesLegacyJWTAndIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "group", group)
 	require.Equal(t, "zone", zone)
+}
+
+func TestMetadataUpdatesInvalidateOnlyChangedEnrollmentJWT(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpointKey, updateKey, value string
+		invalidate                          bool
+	}{
+		{"backend", MetadataKeyBackendBaseURL, MetadataKeyBackendBaseURL, "https://other.example.com", true},
+		{"SAK", MetadataKeyBackendBaseURL, MetadataKeySAKToken, "new-sak", true},
+		{"revision", MetadataKeyBackendBaseURL, MetadataKeyEnrolledAt, "new-revision", true},
+		{"legacy enroll", "enroll_endpoint", "enroll_endpoint", "https://other.example.com/enroll", true},
+		{"legacy metrics", "metrics_endpoint", "metrics_endpoint", "https://other.example.com/metrics", true},
+		{"legacy logs", "logs_endpoint", "logs_endpoint", "https://other.example.com/logs", true},
+		{"legacy nonce", "nonce_endpoint", "nonce_endpoint", "https://other.example.com/nonce", true},
+		{"unchanged SAK", MetadataKeyBackendBaseURL, MetadataKeySAKToken, "sak", false},
+		{"equivalent endpoint", MetadataKeyBackendBaseURL, MetadataKeyBackendBaseURL, "https://backend.example.com/", false},
+		{"unrelated metadata", MetadataKeyBackendBaseURL, MetadataKeyNodeGroup, "group", false},
+		{"inactive legacy endpoint", MetadataKeyBackendBaseURL, "metrics_endpoint", "https://other.example.com/metrics", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			state := newTestSQLiteState(t)
+			path, err := state.stateFileFn()
+			require.NoError(t, err)
+			db, err := sqlite.Open(path)
+			require.NoError(t, err)
+			defer db.Close()
+			require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
+			for key, value := range map[string]string{tc.endpointKey: "https://backend.example.com", MetadataKeySAKToken: "sak", MetadataKeyEnrolledAt: "original-revision", pkgmetadata.MetadataKeyToken: "original-jwt"} {
+				require.NoError(t, pkgmetadata.SetMetadata(ctx, db, key, value))
+			}
+			before, err := state.GetEnrollment(ctx)
+			require.NoError(t, err)
+			require.NoError(t, UpdateMetadata(ctx, db, tc.updateKey, tc.value))
+			after, err := state.GetEnrollment(ctx)
+			require.NoError(t, err)
+			if tc.invalidate {
+				require.Empty(t, after.JWT)
+				require.NotEqual(t, before.Revision, after.Revision)
+				// An already-running old session cannot put its token back.
+				require.NoError(t, state.SaveJWT(ctx, before, "late-jwt"))
+				after, err = state.GetEnrollment(ctx)
+				require.NoError(t, err)
+				require.Empty(t, after.JWT)
+			} else {
+				require.Equal(t, before, after)
+			}
+		})
+	}
+}
+
+func TestMetadataEnrollmentUpdateRollsBackWhenInvalidationFails(t *testing.T) {
+	ctx := context.Background()
+	state := newTestSQLiteState(t)
+	require.NoError(t, state.SetBackendBaseURL(ctx, "https://backend.example.com"))
+	require.NoError(t, state.SetSAK(ctx, "sak"))
+	before, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.NoError(t, state.SaveJWT(ctx, before, "saved-jwt"))
+	before, err = state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	path, err := state.stateFileFn()
+	require.NoError(t, err)
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER reject_token_delete BEFORE DELETE ON gpud_metadata
+ WHEN OLD.key = 'token' BEGIN SELECT RAISE(ABORT, 'cannot delete token'); END`)
+	require.NoError(t, err)
+	require.Error(t, UpdateMetadata(ctx, db, MetadataKeySAKToken, "new-sak"))
+	after, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }

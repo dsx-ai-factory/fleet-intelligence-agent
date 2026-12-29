@@ -174,3 +174,71 @@ func TestPersistenceFailureKeepsUsableJWTInMemory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "usable", jwt)
 }
+
+func TestChangedEnrollmentNeverReusesSavedJWT(t *testing.T) {
+	for _, field := range []string{"endpoint", "SAK"} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restart=%v", field, restart), func(t *testing.T) {
+				ctx := context.Background()
+				enrolls := 0
+				expectedSAK := "sak"
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v1/agent/enroll" {
+						enrolls++
+						assert.Equal(t, "Bearer "+expectedSAK, r.Header.Get("Authorization"))
+						_, _ = io.WriteString(w, `{"jwtAssertion":"new-jwt"}`)
+						return
+					}
+					assert.Equal(t, "Bearer new-jwt", r.Header.Get("Authorization"), "must never send the previous enrollment's JWT")
+					_, _ = io.WriteString(w, `{"nonce":"nonce"}`)
+				})
+				first := httptest.NewServer(handler)
+				defer first.Close()
+				second := httptest.NewServer(handler)
+				defer second.Close()
+				path := filepath.Join(t.TempDir(), "agent.state")
+				state := persistentTestState(t, path)
+				require.NoError(t, state.SetBackendBaseURL(ctx, first.URL))
+				require.NoError(t, state.SetSAK(ctx, "sak"))
+				manager := NewWithState(state)
+				require.NoError(t, manager.Seed(ctx, "old-jwt"))
+				if field == "endpoint" {
+					require.NoError(t, state.SetBackendBaseURL(ctx, second.URL))
+				} else {
+					expectedSAK = "new-sak"
+					require.NoError(t, state.SetSAK(ctx, expectedSAK))
+				}
+				if restart {
+					manager = NewWithState(persistentTestState(t, path))
+				}
+				require.NoError(t, manager.Request(ctx, func(ctx context.Context, client backendclient.Client, jwt string) error {
+					_, err := client.GetNonce(ctx, "node", jwt)
+					return err
+				}))
+				require.Equal(t, 1, enrolls)
+			})
+		}
+	}
+}
+
+func TestRevertedEnrollmentDoesNotReviveOldJWT(t *testing.T) {
+	ctx := context.Background()
+	state := persistentTestState(t, filepath.Join(t.TempDir(), "agent.state"))
+	require.NoError(t, state.SetBackendBaseURL(ctx, "https://backend.example.com"))
+	require.NoError(t, state.SetSAK(ctx, "original-sak"))
+	manager := NewWithState(state, func(string) (backendclient.Client, error) {
+		return &testClient{enroll: func(context.Context, string) (string, error) { return "new-jwt", nil }}, nil
+	})
+	require.NoError(t, manager.Seed(ctx, "old-jwt"))
+	old, err := manager.getSession(ctx)
+	require.NoError(t, err)
+	require.NoError(t, state.SetSAK(ctx, "temporary-sak"))
+	require.NoError(t, state.SetSAK(ctx, "original-sak"))
+	old.observe(ctx, "old-jwt", "late-jwt")
+	saved, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.Empty(t, saved.JWT)
+	jwt, err := manager.GetJWT(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "new-jwt", jwt)
+}

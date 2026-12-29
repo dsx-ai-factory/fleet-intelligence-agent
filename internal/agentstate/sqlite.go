@@ -190,6 +190,48 @@ func (s *sqliteState) GetSAK(ctx context.Context) (string, bool, error) {
 	return s.getMetadata(ctx, MetadataKeySAKToken)
 }
 
+// UpdateMetadata invalidates the saved JWT atomically when an enrollment input
+// changes its effective identity. Unrelated and no-op updates preserve the JWT.
+func UpdateMetadata(ctx context.Context, db *sql.DB, key, value string) error {
+	switch key {
+	case MetadataKeyBackendBaseURL, MetadataKeySAKToken, MetadataKeyEnrolledAt,
+		"enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint":
+	default:
+		return pkgmetadata.SetMetadata(ctx, db, key, value)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	before, err := readEnrollment(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+		return err
+	}
+	after, err := readEnrollment(ctx, tx)
+	if err != nil {
+		return err
+	}
+	before.JWT, after.JWT = "", ""
+	if before != after {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken); err != nil {
+			return err
+		}
+		// A change and subsequent revert must not revive an old in-flight session.
+		if key != MetadataKeyEnrolledAt {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, MetadataKeyEnrolledAt, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *sqliteState) SetSAK(ctx context.Context, value string) error {
 	return s.setMetadata(ctx, MetadataKeySAKToken, value)
 }
@@ -434,7 +476,7 @@ func (s *sqliteState) setMetadata(ctx context.Context, key, value string) error 
 	if err := pkgmetadata.CreateTableMetadata(ctx, db); err != nil {
 		return fmt.Errorf("create metadata table: %w", err)
 	}
-	if err := pkgmetadata.SetMetadata(ctx, db, key, value); err != nil {
+	if err := UpdateMetadata(ctx, db, key, value); err != nil {
 		return fmt.Errorf("set metadata %q: %w", key, err)
 	}
 	return nil

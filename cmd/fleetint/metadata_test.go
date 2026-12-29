@@ -17,10 +17,16 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"flag"
+	"os"
 	"testing"
 
 	pkgmetadata "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metadata"
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli"
+
+	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
 )
 
 func TestWriteMetadataPreservesAgentIdentityAndMasksSecrets(t *testing.T) {
@@ -34,4 +40,41 @@ func TestWriteMetadataPreservesAgentIdentityAndMasksSecrets(t *testing.T) {
 	writeMetadata(&out, metadata)
 	require.Equal(t, "agent: custom-agent-label\nagent_uuid: persisted-agent-uuid\nhostname: node-01\nmachine_id: persisted-agent-uuid\nsak_token: "+pkgmetadata.MaskToken("secret-token-value")+"\n", out.String())
 	require.NotContains(t, metadata, "agent_uuid", "display alias must not migrate or duplicate persisted state")
+}
+
+func TestMetadataCommandInvalidatesChangedEnrollmentJWT(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("test expects non-root default state path resolution")
+	}
+	for _, tc := range []struct {
+		key, value string
+		invalidate bool
+	}{
+		{"backend_base_url", "https://other.example.com", true},
+		{"sak_token", "new-sak", true},
+		{"sak_token", "sak", false},
+	} {
+		t.Run(tc.key+"/"+tc.value, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			ctx := context.Background()
+			state := agentstate.NewSQLite()
+			require.NoError(t, state.SetBackendBaseURL(ctx, "https://backend.example.com"))
+			require.NoError(t, state.SetSAK(ctx, "sak"))
+			enrollment, err := state.GetEnrollment(ctx)
+			require.NoError(t, err)
+			require.NoError(t, state.SaveJWT(ctx, enrollment, "saved-jwt"))
+			flags := flag.NewFlagSet("metadata", flag.ContinueOnError)
+			flags.String("log-level", "error", "")
+			flags.String("set-key", tc.key, "")
+			flags.String("set-value", tc.value, "")
+			require.NoError(t, metadataCommand(cli.NewContext(cli.NewApp(), flags, nil)))
+			saved, err := state.GetEnrollment(ctx)
+			require.NoError(t, err)
+			if tc.invalidate {
+				require.Empty(t, saved.JWT)
+			} else {
+				require.Equal(t, "saved-jwt", saved.JWT)
+			}
+		})
+	}
 }
