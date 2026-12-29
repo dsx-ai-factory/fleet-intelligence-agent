@@ -38,16 +38,17 @@ func TestRemoveEnrollmentMetadata(t *testing.T) {
 	require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
 
 	for key, value := range map[string]string{
-		pkgmetadata.MetadataKeyToken:         "jwt-token",
-		agentstate.MetadataKeySAKToken:       "sak-token",
-		agentstate.MetadataKeyBackendBaseURL: "https://backend.example.com",
-		agentstate.MetadataKeyNodeGroup:      "group-a",
-		agentstate.MetadataKeyComputeZone:    "zone-a",
-		"enroll_endpoint":                    "https://backend.example.com/api/v1/enroll",
-		"metrics_endpoint":                   "https://backend.example.com/api/v1/health/metrics",
-		"logs_endpoint":                      "https://backend.example.com/api/v1/health/logs",
-		"nonce_endpoint":                     "https://backend.example.com/api/v1/attest/nonce",
-		"keep_me":                            "still-here",
+		pkgmetadata.MetadataKeyToken:             "jwt-token",
+		agentstate.MetadataKeySAKToken:           "sak-token",
+		agentstate.MetadataKeyEnrollmentRevision: "managed-revision",
+		agentstate.MetadataKeyBackendBaseURL:     "https://backend.example.com",
+		agentstate.MetadataKeyNodeGroup:          "group-a",
+		agentstate.MetadataKeyComputeZone:        "zone-a",
+		"enroll_endpoint":                        "https://backend.example.com/api/v1/enroll",
+		"metrics_endpoint":                       "https://backend.example.com/api/v1/health/metrics",
+		"logs_endpoint":                          "https://backend.example.com/api/v1/health/logs",
+		"nonce_endpoint":                         "https://backend.example.com/api/v1/attest/nonce",
+		"keep_me":                                "still-here",
 	} {
 		require.NoError(t, pkgmetadata.SetMetadata(ctx, db, key, value))
 	}
@@ -57,6 +58,7 @@ func TestRemoveEnrollmentMetadata(t *testing.T) {
 	for _, key := range []string{
 		pkgmetadata.MetadataKeyToken,
 		agentstate.MetadataKeySAKToken,
+		agentstate.MetadataKeyEnrollmentRevision,
 		agentstate.MetadataKeyBackendBaseURL,
 		agentstate.MetadataKeyNodeGroup,
 		agentstate.MetadataKeyComputeZone,

@@ -22,15 +22,17 @@ import (
 )
 
 const (
-	MetadataKeyBackendBaseURL = "backend_base_url"
-	MetadataKeySAKToken       = "sak_token"
-	MetadataKeyEnrolledAt     = "enrolled_at"
-	MetadataKeyNodeGroup      = "node_group"
-	MetadataKeyComputeZone    = "compute_zone"
+	MetadataKeyBackendBaseURL     = "backend_base_url"
+	MetadataKeySAKToken           = "sak_token"
+	MetadataKeyEnrolledAt         = "enrolled_at"
+	MetadataKeyEnrollmentRevision = "enrollment_revision"
+	MetadataKeyNodeGroup          = "node_group"
+	MetadataKeyComputeZone        = "compute_zone"
 )
 
-// Enrollment is an atomic snapshot of persisted credentials. Revision changes
-// even when re-enrollment uses the same endpoint and SAK.
+// Enrollment is an atomic snapshot of persisted credentials. Revision combines
+// the managed generation with enrolled_at, falling back to enrolled_at for legacy
+// state. It changes even when re-enrollment uses the same endpoint and SAK.
 type Enrollment struct {
 	BaseURL  string
 	SAK      string

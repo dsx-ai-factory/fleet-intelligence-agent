@@ -564,3 +564,22 @@ func TestEnrollmentCancellationAfterCommitIsNonfatal(t *testing.T) {
 	require.NoError(t, Enroll(ctx, "https://backend.example.com", "sak"))
 	require.True(t, committed)
 }
+
+func TestReenrollmentWithSameTimestampGetsNewRevision(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("test expects non-root default state path resolution")
+	}
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	enrolledAt := time.Unix(100, 0).UTC()
+	require.NoError(t, storeConfigInMetadata(ctx, "https://backend.example.com", "first-jwt", "sak", enrolledAt, EnrollMetadata{}))
+	state := agentstate.NewSQLite()
+	first, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.NoError(t, storeConfigInMetadata(ctx, "https://backend.example.com", "second-jwt", "sak", enrolledAt, EnrollMetadata{}))
+	require.NoError(t, state.SaveJWT(ctx, first, "late-first-jwt"))
+	second, err := state.GetEnrollment(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, first.Revision, second.Revision)
+	require.Equal(t, "second-jwt", second.JWT)
+}

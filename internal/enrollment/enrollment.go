@@ -27,6 +27,7 @@ import (
 	pkgmetadata "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metadata"
 	nvidiadcgm "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/sqlite"
+	"github.com/google/uuid"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentidentity"
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/agentstate"
@@ -176,10 +177,11 @@ func storeConfigInMetadata(ctx context.Context, baseURL, jwtToken, sakToken stri
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?), (?, ?), (?, ?), (?, ?)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
  ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		agentstate.MetadataKeySAKToken, sakToken, agentstate.MetadataKeyBackendBaseURL, baseURL,
-		agentstate.MetadataKeyEnrolledAt, enrolledAt.Format(time.RFC3339Nano), pkgmetadata.MetadataKeyToken, jwtToken); err != nil {
+		agentstate.MetadataKeyEnrolledAt, enrolledAt.Format(time.RFC3339Nano), pkgmetadata.MetadataKeyToken, jwtToken,
+		agentstate.MetadataKeyEnrollmentRevision, uuid.NewString()); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

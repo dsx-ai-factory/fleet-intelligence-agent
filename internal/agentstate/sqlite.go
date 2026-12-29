@@ -25,6 +25,7 @@ import (
 
 	pkgmetadata "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metadata"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/sqlite"
+	"github.com/google/uuid"
 	sqlite3 "github.com/mattn/go-sqlite3"
 
 	"github.com/dsx-ai-factory/fleet-intelligence-agent/internal/config"
@@ -138,7 +139,7 @@ func readEnrollmentMetadata(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }) (map[string]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT key, value FROM gpud_metadata
- WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint', 'token')`)
+ WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enrollment_revision', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint', 'token')`)
 	if err != nil {
 		return nil, err
 	}
@@ -159,6 +160,9 @@ func readEnrollmentMetadata(ctx context.Context, db interface {
 
 func enrollmentFromMetadata(values map[string]string) Enrollment {
 	enrollment := Enrollment{SAK: values[MetadataKeySAKToken], Revision: values[MetadataKeyEnrolledAt], JWT: values[pkgmetadata.MetadataKeyToken]}
+	if revision := values[MetadataKeyEnrollmentRevision]; revision != "" {
+		enrollment.Revision = revision + ":" + enrollment.Revision
+	}
 	for _, key := range []string{MetadataKeyBackendBaseURL, "enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint"} {
 		if raw := values[key]; raw != "" {
 			if base, err := endpoint.DeriveBackendBaseURL(raw); err == nil {
@@ -208,6 +212,8 @@ func (s *sqliteState) GetSAK(ctx context.Context) (string, bool, error) {
 // changes its effective identity. Unrelated and no-op updates preserve the JWT.
 func UpdateMetadata(ctx context.Context, db *sql.DB, key, value string) error {
 	switch key {
+	case MetadataKeyEnrollmentRevision:
+		return errors.New("enrollment revision is managed automatically")
 	case MetadataKeyBackendBaseURL, MetadataKeySAKToken, MetadataKeyEnrolledAt,
 		"enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint":
 	default:
@@ -236,12 +242,10 @@ func UpdateMetadata(ctx context.Context, db *sql.DB, key, value string) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken); err != nil {
 			return err
 		}
-		// A change and subsequent revert must not revive an old in-flight session.
-		if key != MetadataKeyEnrolledAt {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
- ON CONFLICT(key) DO UPDATE SET value = excluded.value`, MetadataKeyEnrolledAt, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-				return err
-			}
+		// The editable enrollment timestamp must not be able to revive a snapshot.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, MetadataKeyEnrollmentRevision, uuid.NewString()); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()

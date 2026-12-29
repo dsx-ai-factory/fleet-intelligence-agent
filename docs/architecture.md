@@ -141,6 +141,9 @@ An endpoint, SAK, or enrollment revision change starts a new session; unenrollme
 clears the active session. Old in-flight responses update only their old session.
 Metadata edits that change the effective enrollment atomically delete the saved
 JWT and advance its revision; unchanged enrollment settings preserve the JWT.
+The revision includes a fresh managed identifier, separate from the editable
+`enrolled_at` timestamp, so restoring an earlier timestamp cannot revive an old
+session. Legacy state uses its timestamp until the next enrollment change.
 The enrollment CLI atomically saves its initial JWT with the enrollment
 configuration before its best-effort inventory sync. Late responses cannot
 overwrite a changed enrollment's persisted JWT. A saved JWT lets a restarted

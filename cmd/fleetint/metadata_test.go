@@ -52,6 +52,7 @@ func TestMetadataCommandInvalidatesChangedEnrollmentJWT(t *testing.T) {
 	}{
 		{"backend_base_url", "https://other.example.com", true},
 		{"sak_token", "new-sak", true},
+		{"enrolled_at", "2026-01-01T00:00:00Z", true},
 		{"sak_token", "sak", false},
 	} {
 		t.Run(tc.key+"/"+tc.value, func(t *testing.T) {
