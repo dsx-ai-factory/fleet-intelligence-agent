@@ -45,6 +45,8 @@ type stubState struct {
 	agentErr  error
 }
 
+func (s *stubState) SaveJWT(context.Context, agentstate.Enrollment, string) error { return nil }
+
 func (s *stubState) GetBackendBaseURL(context.Context) (string, bool, error) {
 	return s.baseURL, s.baseOK, s.baseErr
 }

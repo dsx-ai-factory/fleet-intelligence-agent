@@ -152,7 +152,7 @@ func TestEnrollmentChangesIsolateInflightResponses(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, "new-session", jwt)
-			old.observe("old-session", "late-response")
+			old.observe(context.Background(), "old-session", "late-response")
 			jwt, err = m.GetJWT(context.Background())
 			require.NoError(t, err)
 			require.Equal(t, "new-session", jwt)
@@ -169,16 +169,16 @@ func TestConcurrentRefreshKeepsFirstAcceptedResponse(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, jwt := range []string{"B", "C"} {
 		wg.Add(1)
-		go func() { defer wg.Done(); s.observe("A", jwt) }()
+		go func() { defer wg.Done(); s.observe(context.Background(), "A", jwt) }()
 	}
 	wg.Wait()
 	token, err := m.GetJWT(ctx)
 	require.NoError(t, err)
 	require.Contains(t, []string{"B", "C"}, token)
-	s.observe("A", "late")
+	s.observe(context.Background(), "A", "late")
 	require.Equal(t, token, s.currentJWT())
 }
-func TestRestartAcquiresFromSAK(t *testing.T) {
+func TestRestartWithoutPersistedJWTAcquiresFromSAK(t *testing.T) {
 	enrolls := 0
 	client := &testClient{enroll: func(context.Context, string) (string, error) { enrolls++; return fmt.Sprintf("jwt-%d", enrolls), nil }}
 	first, err := testManager(client).GetJWT(context.Background())
@@ -361,7 +361,7 @@ func TestRecoveryUsesConcurrentRefreshAfterExchangeFailure(t *testing.T) {
 				})
 			}()
 			<-entered
-			s.observe("A", "B")
+			s.observe(context.Background(), "A", "B")
 			if outcome == "canceled" {
 				cancel()
 			}

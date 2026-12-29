@@ -365,7 +365,7 @@ func TestSQLiteStateAgentUUIDUsesPersistedLegacyKey(t *testing.T) {
 	require.Zero(t, aliases, "renaming accessors must not introduce a second persisted identity")
 }
 
-func TestEnrollmentMigrationPreservesCredentialsAndIdentity(t *testing.T) {
+func TestEnrollmentSnapshotPreservesLegacyJWTAndIdentity(t *testing.T) {
 	ctx := context.Background()
 	state := newTestSQLiteState(t)
 	require.NoError(t, state.SetSAK(ctx, "sak"))
@@ -379,14 +379,9 @@ func TestEnrollmentMigrationPreservesCredentialsAndIdentity(t *testing.T) {
 	db, err := sqlite.Open(file)
 	require.NoError(t, err)
 	defer db.Close()
-	require.NoError(t, RemovePersistedJWT(ctx, db))
-	require.NoError(t, RemovePersistedJWT(ctx, db))
-	var count int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken).Scan(&count))
-	require.Zero(t, count)
 	enrollment, err := state.GetEnrollment(ctx)
 	require.NoError(t, err)
-	require.Equal(t, Enrollment{BaseURL: "https://backend.example.com", SAK: "sak", Revision: time.Unix(100, 0).UTC().Format(time.RFC3339Nano)}, enrollment)
+	require.Equal(t, Enrollment{BaseURL: "https://backend.example.com", SAK: "sak", Revision: time.Unix(100, 0).UTC().Format(time.RFC3339Nano), JWT: "old-jwt"}, enrollment)
 	node, ok, err := state.GetAgentUUID(ctx)
 	require.NoError(t, err)
 	require.True(t, ok)

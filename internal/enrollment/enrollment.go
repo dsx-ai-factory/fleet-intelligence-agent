@@ -85,17 +85,10 @@ func EnrollWithConfigAndMetadata(ctx context.Context, baseEndpoint, sakToken str
 	}
 	enrolledAt := time.Now().UTC()
 
-	// The enrollment command uses its freshly validated configuration for this
-	// one sync. The daemon reads persisted enrollment on every operation.
-	auth := backendauth.New(func(context.Context) (agentstate.Enrollment, error) {
-		return agentstate.Enrollment{BaseURL: baseURL.String(), SAK: sakToken, Revision: enrolledAt.Format(time.RFC3339Nano)}, nil
-	}, newBackendClient)
-	if err := auth.Seed(ctx, jwtToken); err != nil {
-		return err
-	}
-	if err := storeEnrollmentConfig(ctx, baseURL.String(), sakToken, enrolledAt, normalizedEnrollMetadata(metadata)); err != nil {
+	if err := storeEnrollmentConfig(ctx, baseURL.String(), jwtToken, sakToken, enrolledAt, normalizedEnrollMetadata(metadata)); err != nil {
 		return fmt.Errorf("failed to store configuration: %w", err)
 	}
+	auth := backendauth.NewWithState(agentstate.NewSQLite(), newBackendClient)
 	syncCtx, cancel := context.WithTimeout(ctx, postEnrollInventorySyncTimeout)
 	defer cancel()
 	if err := runWithContext(syncCtx, func() error {
@@ -158,7 +151,7 @@ func trimmedOptionalString(value *string) *string {
 	return &trimmed
 }
 
-func storeConfigInMetadata(ctx context.Context, baseURL, sakToken string, enrolledAt time.Time, metadata EnrollMetadata) error {
+func storeConfigInMetadata(ctx context.Context, baseURL, jwtToken, sakToken string, enrolledAt time.Time, metadata EnrollMetadata) error {
 	stateFile, err := config.DefaultStateFile()
 	if err != nil {
 		return fmt.Errorf("failed to get state file path: %w", err)
@@ -177,20 +170,16 @@ func storeConfigInMetadata(ctx context.Context, baseURL, sakToken string, enroll
 		return fmt.Errorf("failed to create metadata table: %w", err)
 	}
 
-	// Persist credentials and enrollment revision atomically. Existing JWTs are
-	// removed during this compatible state migration; identity is unchanged.
+	// Persist credentials, JWT, and enrollment revision atomically.
 	tx, err := dbRW.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?), (?, ?), (?, ?)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?), (?, ?), (?, ?), (?, ?)
  ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		agentstate.MetadataKeySAKToken, sakToken, agentstate.MetadataKeyBackendBaseURL, baseURL,
-		agentstate.MetadataKeyEnrolledAt, enrolledAt.Format(time.RFC3339Nano)); err != nil {
+		agentstate.MetadataKeyEnrolledAt, enrolledAt.Format(time.RFC3339Nano), pkgmetadata.MetadataKeyToken, jwtToken); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

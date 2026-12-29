@@ -96,6 +96,9 @@ func TestEnrollWorkflow(t *testing.T) {
 	require.Equal(t, "sak-token", client.enrollSAK)
 	require.True(t, ensureCalled)
 	require.True(t, syncCalled)
+	saved, err := agentstate.NewSQLite().GetEnrollment(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "jwt-token", saved.JWT)
 }
 
 func TestEnrollWorkflowPassesConfigToInventorySync(t *testing.T) {
@@ -179,6 +182,7 @@ func TestStoreConfigInMetadataPreservesOptionalMetadataWhenUnset(t *testing.T) {
 	err := storeConfigInMetadata(
 		ctx,
 		"https://example.com",
+		"jwt-token",
 		"sak-token",
 		time.Now().UTC(),
 		EnrollMetadata{
@@ -191,6 +195,7 @@ func TestStoreConfigInMetadataPreservesOptionalMetadataWhenUnset(t *testing.T) {
 	err = storeConfigInMetadata(
 		ctx,
 		"https://example.com",
+		"jwt-token",
 		"sak-token-2",
 		time.Now().UTC(),
 		EnrollMetadata{},
@@ -221,6 +226,7 @@ func TestStoreConfigInMetadataClearsOptionalMetadataWhenSetToEmpty(t *testing.T)
 	err := storeConfigInMetadata(
 		ctx,
 		"https://example.com",
+		"jwt-token",
 		"sak-token",
 		time.Now().UTC(),
 		EnrollMetadata{
@@ -233,6 +239,7 @@ func TestStoreConfigInMetadataClearsOptionalMetadataWhenSetToEmpty(t *testing.T)
 	err = storeConfigInMetadata(
 		ctx,
 		"https://example.com",
+		"jwt-token",
 		"sak-token-2",
 		time.Now().UTC(),
 		EnrollMetadata{
@@ -369,7 +376,7 @@ func TestEnrollWorkflowErrors(t *testing.T) {
 			t.Fatal("inventory sync should not run when agent UUID initialization fails")
 			return nil
 		}
-		storeEnrollmentConfig = func(context.Context, string, string, time.Time, EnrollMetadata) error {
+		storeEnrollmentConfig = func(context.Context, string, string, string, time.Time, EnrollMetadata) error {
 			t.Fatal("enrollment metadata should not be stored when agent UUID initialization fails")
 			return nil
 		}
@@ -510,6 +517,7 @@ func TestStoreConfigInMetadataSecuresFreshStateFile(t *testing.T) {
 	err := storeConfigInMetadata(
 		context.Background(),
 		"https://example.com",
+		"jwt-token",
 		"sak-token",
 		time.Now().UTC(),
 		EnrollMetadata{},
@@ -544,7 +552,7 @@ func TestEnrollmentCancellationAfterCommitIsNonfatal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	committed := false
-	storeEnrollmentConfig = func(context.Context, string, string, time.Time, EnrollMetadata) error {
+	storeEnrollmentConfig = func(context.Context, string, string, string, time.Time, EnrollMetadata) error {
 		committed = true
 		cancel()
 		return nil

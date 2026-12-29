@@ -837,3 +837,21 @@ func TestBackendWorkflowsUseConfiguredStateDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "configured-sak", enrollment.SAK)
 }
+
+func TestInitializeDatabasesPreservesJWTOnRestart(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{State: filepath.Join(t.TempDir(), "agent.state")}
+	rw, ro, err := initializeDatabases(ctx, cfg)
+	require.NoError(t, err)
+	_, err = rw.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES ('token', 'legacy-jwt')`)
+	require.NoError(t, err)
+	require.NoError(t, ro.Close())
+	require.NoError(t, rw.Close())
+	rw, ro, err = initializeDatabases(ctx, cfg)
+	require.NoError(t, err)
+	defer rw.Close()
+	defer ro.Close()
+	saved, err := agentstate.ReadEnrollment(ctx, ro)
+	require.NoError(t, err)
+	require.Equal(t, "legacy-jwt", saved.JWT)
+}

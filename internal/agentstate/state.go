@@ -30,11 +30,12 @@ const (
 )
 
 // Enrollment is an atomic snapshot of persisted credentials. Revision changes
-// even when re-enrollment uses the same endpoint and SAK. It contains no JWT.
+// even when re-enrollment uses the same endpoint and SAK.
 type Enrollment struct {
 	BaseURL  string
 	SAK      string
 	Revision string
+	JWT      string
 }
 
 // State provides local persisted metadata/state access for backend workflows.
@@ -43,6 +44,8 @@ type State interface {
 	SetBackendBaseURL(ctx context.Context, value string) error
 
 	GetEnrollment(ctx context.Context) (Enrollment, error)
+	// SaveJWT updates the legacy token key only if the enrollment still matches.
+	SaveJWT(ctx context.Context, enrollment Enrollment, jwt string) error
 
 	GetSAK(ctx context.Context) (value string, ok bool, err error)
 	SetSAK(ctx context.Context, value string) error

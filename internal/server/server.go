@@ -134,11 +134,6 @@ func initializeDatabases(ctx context.Context, cfg *config.Config) (*sql.DB, *sql
 		dbRW.Close()
 		return nil, nil, fmt.Errorf("failed to create metadata table: %w", err)
 	}
-	if err := agentstate.RemovePersistedJWT(ctx, dbRW); err != nil {
-		dbRO.Close()
-		dbRW.Close()
-		return nil, nil, fmt.Errorf("remove old persisted JWT: %w", err)
-	}
 	if err := config.SecureStateFilePermissions(stateFile); err != nil {
 		dbRO.Close()
 		dbRW.Close()
@@ -781,5 +776,5 @@ func (s *Server) healthz() gin.HandlerFunc {
 
 func (s *Server) initializeBackendAuth() {
 	s.state = agentstate.NewSQLiteWithDB(s.dbRW, s.dbRO)
-	s.auth = backendauth.New(s.state.GetEnrollment)
+	s.auth = backendauth.NewWithState(s.state)
 }

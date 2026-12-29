@@ -290,7 +290,7 @@ func (e *healthExporter) exportToHTTP(ctx context.Context, data *collector.Healt
 	newToken, sendErr := httpWriter.Send(ctx, data, metricsEndpoint, logsEndpoint, e.options.config.RetryMaxAttempts, authToken)
 
 	// Explicit standalone tokens may rotate in memory. Enrolled requests use
-	// the shared manager's transport and never copy JWTs into config or SQLite.
+	// the shared manager's transport, which owns JWT caching and persistence.
 	if !collectorMode && !managed && newToken != "" {
 		e.options.config.AuthToken = newToken
 	}
@@ -387,7 +387,7 @@ func (e *healthExporter) refreshConfigFromMetadata(ctx context.Context) {
 		}
 	}
 
-	// Authentication is owned by the shared manager, never metadata's old JWT.
+	// Authentication and JWT persistence are owned by the shared manager.
 }
 
 func (e *healthExporter) readValidatedEndpoint(ctx context.Context, key string) string {

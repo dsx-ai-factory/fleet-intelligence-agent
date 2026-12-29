@@ -121,8 +121,14 @@ func (s *sqliteState) GetEnrollment(ctx context.Context) (Enrollment, error) {
 // ReadEnrollment reads credentials in one SQLite snapshot, including metadata
 // written by older agents that stored only endpoint-specific URLs.
 func ReadEnrollment(ctx context.Context, db *sql.DB) (Enrollment, error) {
+	return readEnrollment(ctx, db)
+}
+
+func readEnrollment(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (Enrollment, error) {
 	rows, err := db.QueryContext(ctx, `SELECT key, value FROM gpud_metadata
- WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint')`)
+ WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint', 'token')`)
 	if err != nil {
 		return Enrollment{}, err
 	}
@@ -138,7 +144,7 @@ func ReadEnrollment(ctx context.Context, db *sql.DB) (Enrollment, error) {
 	if err := rows.Err(); err != nil {
 		return Enrollment{}, err
 	}
-	enrollment := Enrollment{SAK: values[MetadataKeySAKToken], Revision: values[MetadataKeyEnrolledAt]}
+	enrollment := Enrollment{SAK: values[MetadataKeySAKToken], Revision: values[MetadataKeyEnrolledAt], JWT: values[pkgmetadata.MetadataKeyToken]}
 	for _, key := range []string{MetadataKeyBackendBaseURL, "enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint"} {
 		if raw := values[key]; raw != "" {
 			if base, err := endpoint.DeriveBackendBaseURL(raw); err == nil {
@@ -150,10 +156,34 @@ func ReadEnrollment(ctx context.Context, db *sql.DB) (Enrollment, error) {
 	return enrollment, nil
 }
 
-// RemovePersistedJWT migrates old state without changing identity or credentials.
-func RemovePersistedJWT(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken)
-	return err
+// SaveJWT cannot let a late response overwrite a newer enrollment's token.
+func (s *sqliteState) SaveJWT(ctx context.Context, enrollment Enrollment, jwt string) error {
+	db, err := s.openReadWrite()
+	if err != nil {
+		return err
+	}
+	defer s.close(db)
+	if err := s.securePermissions(); err != nil {
+		return fmt.Errorf("secure state file permissions: %w", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := readEnrollment(ctx, tx)
+	if err != nil {
+		return err
+	}
+	current.JWT, enrollment.JWT = "", ""
+	if current != enrollment {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
+ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, pkgmetadata.MetadataKeyToken, jwt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *sqliteState) GetSAK(ctx context.Context) (string, bool, error) {

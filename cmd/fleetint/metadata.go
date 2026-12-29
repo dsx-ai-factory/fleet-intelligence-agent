@@ -83,7 +83,7 @@ func metadataCommand(cliContext *cli.Context) error {
 		return nil
 	}
 	if setKey == pkgmetadata.MetadataKeyToken {
-		return fmt.Errorf("JWTs are managed in memory; use fleetint enroll to configure credentials")
+		return fmt.Errorf("JWTs are managed automatically; use fleetint enroll to configure credentials")
 	}
 	// Both names address one persisted value, including on older installations.
 	if setKey == "agent_uuid" {
