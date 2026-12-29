@@ -39,11 +39,15 @@ var ErrEnrollmentChanged = errors.New("agent enrollment changed during request")
 type ClientFactory func(string) (backendclient.Client, error)
 type EnrollmentSource func(context.Context) (agentstate.Enrollment, error)
 
+type jwtStore interface {
+	SaveJWT(context.Context, agentstate.Enrollment, string) error
+}
+
 // Manager is shared by all backend workflows in one agent process.
 type Manager struct {
 	source      EnrollmentSource
 	factory     ClientFactory
-	persist     func(context.Context, agentstate.Enrollment, string) error
+	store       jwtStore
 	sessionLock chan struct{}
 	active      *session
 }
@@ -53,7 +57,6 @@ type session struct {
 	mu         sync.Mutex
 	jwt        string
 	exchange   *tokenExchange
-	persist    func(context.Context, agentstate.Enrollment, string) error
 }
 
 func New(source EnrollmentSource, factories ...ClientFactory) *Manager {
@@ -67,7 +70,7 @@ func New(source EnrollmentSource, factories ...ClientFactory) *Manager {
 // NewWithState restores the saved JWT and persists accepted token updates.
 func NewWithState(state agentstate.State, factories ...ClientFactory) *Manager {
 	m := New(state.GetEnrollment, factories...)
-	m.persist = state.SaveJWT
+	m.store = state
 	return m
 }
 
@@ -99,7 +102,7 @@ func (m *Manager) getSession(ctx context.Context) (*session, error) {
 	jwt := enrollment.JWT
 	enrollment.JWT = "" // Token refreshes do not change the enrollment identity.
 	if m.active == nil || m.active.enrollment != enrollment {
-		m.active = &session{enrollment: enrollment, jwt: jwt, persist: m.persist}
+		m.active = &session{enrollment: enrollment, jwt: jwt}
 	}
 	return m.active, nil
 }
@@ -110,22 +113,22 @@ func (s *session) currentJWT() string {
 	return s.jwt
 }
 
-func (s *session) observe(ctx context.Context, requestJWT, refreshedJWT string) {
+func (m *Manager) observe(ctx context.Context, s *session, requestJWT, refreshedJWT string) {
 	if refreshedJWT == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.jwt == requestJWT {
-		s.setJWT(ctx, refreshedJWT)
+		m.setJWT(ctx, s, refreshedJWT)
 	}
 }
 
-// Caller holds mu so token updates reach disk in the same order as memory.
-func (s *session) setJWT(ctx context.Context, jwt string) {
+// Caller holds s.mu so token updates reach disk in the same order as memory.
+func (m *Manager) setJWT(ctx context.Context, s *session, jwt string) {
 	s.jwt = jwt
-	if s.persist != nil {
-		if err := s.persist(ctx, s.enrollment, jwt); err != nil {
+	if m.store != nil {
+		if err := m.store.SaveJWT(ctx, s.enrollment, jwt); err != nil {
 			log.Logger.Warnw("Failed to persist agent JWT", "error", err)
 		}
 	}
@@ -237,7 +240,7 @@ func (m *Manager) acquireToken(ctx context.Context, s *session, rejected string)
 	if jwt == "" {
 		return "", errors.New("enrollment returned an empty JWT")
 	}
-	s.setJWT(ctx, jwt)
+	m.setJWT(ctx, s, jwt)
 	return s.jwt, nil
 }
 
@@ -274,7 +277,7 @@ func (m *Manager) Seed(ctx context.Context, jwt string) error {
 		return err
 	}
 	s.mu.Lock()
-	s.setJWT(ctx, jwt)
+	m.setJWT(ctx, s, jwt)
 	s.mu.Unlock()
 	return nil
 }
@@ -300,7 +303,7 @@ func (m *Manager) Request(ctx context.Context, request func(context.Context, bac
 		}
 		requestSession := s
 		requestCtx := backendclient.WithJWTRefresh(ctx, func(ctx context.Context, used, fresh string) error {
-			requestSession.observe(ctx, used, fresh)
+			m.observe(ctx, requestSession, used, fresh)
 			return nil
 		})
 		err = request(requestCtx, client, jwt)

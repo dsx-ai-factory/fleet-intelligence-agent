@@ -160,15 +160,21 @@ func TestLateRefreshCannotOverwriteNewEnrollmentJWT(t *testing.T) {
 	next, err := state.GetEnrollment(ctx)
 	require.NoError(t, err)
 	require.NoError(t, state.SaveJWT(ctx, next, "new-enrollment"))
-	old.observe(ctx, "old", "late-refresh")
+	manager.observe(ctx, old, "old", "late-refresh")
 	jwt, err := NewWithState(state).GetJWT(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "new-enrollment", jwt)
 }
 
+type failingJWTStore struct{}
+
+func (failingJWTStore) SaveJWT(context.Context, agentstate.Enrollment, string) error {
+	return errors.New("database unavailable")
+}
+
 func TestPersistenceFailureKeepsUsableJWTInMemory(t *testing.T) {
 	manager := testManager(nil)
-	manager.persist = func(context.Context, agentstate.Enrollment, string) error { return errors.New("database unavailable") }
+	manager.store = failingJWTStore{}
 	require.NoError(t, manager.Seed(context.Background(), "usable"))
 	jwt, err := manager.GetJWT(context.Background())
 	require.NoError(t, err)
@@ -234,7 +240,7 @@ func TestRevertedEnrollmentDoesNotReviveOldJWT(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, state.SetSAK(ctx, "temporary-sak"))
 	require.NoError(t, state.SetSAK(ctx, "original-sak"))
-	old.observe(ctx, "old-jwt", "late-jwt")
+	manager.observe(ctx, old, "old-jwt", "late-jwt")
 	saved, err := state.GetEnrollment(ctx)
 	require.NoError(t, err)
 	require.Empty(t, saved.JWT)

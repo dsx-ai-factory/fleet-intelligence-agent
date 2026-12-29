@@ -77,7 +77,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			s.observe(req.Context(), jwt, response.Header.Get("jwt_assertion"))
+			t.manager.observe(req.Context(), s, jwt, response.Header.Get("jwt_assertion"))
 		}
 		if response.StatusCode != http.StatusUnauthorized || attempt == 1 {
 			return response, nil
