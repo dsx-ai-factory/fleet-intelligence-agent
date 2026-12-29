@@ -464,3 +464,19 @@ func TestMetadataEnrollmentUpdateRollsBackWhenInvalidationFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before, after)
 }
+
+func TestMetadataNoOpDoesNotWrite(t *testing.T) {
+	ctx := context.Background()
+	state := newTestSQLiteState(t)
+	require.NoError(t, state.SetSAK(ctx, "sak"))
+	path, err := state.stateFileFn()
+	require.NoError(t, err)
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer db.Close()
+	var before, after int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&before))
+	require.NoError(t, UpdateMetadata(ctx, db, MetadataKeySAKToken, "sak"))
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&after))
+	require.Equal(t, before, after, "writing an identical enrollment value should not modify the database")
+}

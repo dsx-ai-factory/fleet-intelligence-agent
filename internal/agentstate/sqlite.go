@@ -127,23 +127,37 @@ func ReadEnrollment(ctx context.Context, db *sql.DB) (Enrollment, error) {
 func readEnrollment(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }) (Enrollment, error) {
+	values, err := readEnrollmentMetadata(ctx, db)
+	if err != nil {
+		return Enrollment{}, err
+	}
+	return enrollmentFromMetadata(values), nil
+}
+
+func readEnrollmentMetadata(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (map[string]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT key, value FROM gpud_metadata
  WHERE key IN ('backend_base_url', 'sak_token', 'enrolled_at', 'enroll_endpoint', 'metrics_endpoint', 'logs_endpoint', 'nonce_endpoint', 'token')`)
 	if err != nil {
-		return Enrollment{}, err
+		return nil, err
 	}
 	defer rows.Close()
 	values := make(map[string]string)
 	for rows.Next() {
 		var key, value string
 		if err := rows.Scan(&key, &value); err != nil {
-			return Enrollment{}, err
+			return nil, err
 		}
 		values[key] = value
 	}
 	if err := rows.Err(); err != nil {
-		return Enrollment{}, err
+		return nil, err
 	}
+	return values, nil
+}
+
+func enrollmentFromMetadata(values map[string]string) Enrollment {
 	enrollment := Enrollment{SAK: values[MetadataKeySAKToken], Revision: values[MetadataKeyEnrolledAt], JWT: values[pkgmetadata.MetadataKeyToken]}
 	for _, key := range []string{MetadataKeyBackendBaseURL, "enroll_endpoint", "metrics_endpoint", "logs_endpoint", "nonce_endpoint"} {
 		if raw := values[key]; raw != "" {
@@ -153,7 +167,7 @@ func readEnrollment(ctx context.Context, db interface {
 			}
 		}
 	}
-	return enrollment, nil
+	return enrollment
 }
 
 // SaveJWT cannot let a late response overwrite a newer enrollment's token.
@@ -204,19 +218,20 @@ func UpdateMetadata(ctx context.Context, db *sql.DB, key, value string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	before, err := readEnrollment(ctx, tx)
+	values, err := readEnrollmentMetadata(ctx, tx)
 	if err != nil {
 		return err
 	}
+	if previous, exists := values[key]; exists && previous == value {
+		return nil
+	}
+	before := enrollmentFromMetadata(values)
+	values[key] = value
+	after := enrollmentFromMetadata(values)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO gpud_metadata (key, value) VALUES (?, ?)
  ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
 		return err
 	}
-	after, err := readEnrollment(ctx, tx)
-	if err != nil {
-		return err
-	}
-	before.JWT, after.JWT = "", ""
 	if before != after {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM gpud_metadata WHERE key = ?`, pkgmetadata.MetadataKeyToken); err != nil {
 			return err
