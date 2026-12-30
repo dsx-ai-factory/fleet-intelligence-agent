@@ -18,11 +18,15 @@ package dcgm
 import (
 	"context"
 	"encoding/binary"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestFieldValueCache_SetupFailureStoresError documents that setup errors
@@ -207,4 +211,91 @@ type mockReconnectRegistrarInstance struct {
 
 func (m *mockReconnectRegistrarInstance) RegisterReconnectCallback(callback func()) {
 	m.callback = callback
+}
+
+// fieldCacheSnapshotInstance pauses device capture while a session transition runs.
+type fieldCacheSnapshotInstance struct {
+	Instance
+	// A channel lets synctest see when replacement is waiting for this read.
+	gate       chan struct{}
+	generation atomic.Uint64
+	getDevices func() []DeviceInfo
+}
+
+func (i *fieldCacheSnapshotInstance) AcquireSession() func() {
+	<-i.gate
+	return func() { i.gate <- struct{}{} }
+}
+
+func (i *fieldCacheSnapshotInstance) SessionGeneration() uint64 { return i.generation.Load() }
+func (i *fieldCacheSnapshotInstance) GetDevices() []DeviceInfo  { return i.getDevices() }
+
+func TestFieldValueCacheResultsRejectSessionChangeDuringDeviceCapture(t *testing.T) {
+	for _, preserveFieldErrors := range []bool{false, true} {
+		name := "GetResult"
+		if preserveFieldErrors {
+			name = "GetResultPreservingFieldErrors"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const deviceID = uint(7)
+				const fieldID = dcgm.DCGM_FI_DEV_SM_CLOCK
+				base := &mockDCGMInstance{dcgmExists: true, devices: []DeviceInfo{{ID: deviceID, UUID: "GPU-before"}}}
+				inst := &fieldCacheSnapshotInstance{Instance: base, gate: make(chan struct{}, 1)}
+				inst.gate <- struct{}{}
+				inst.generation.Store(1)
+				captured, resume := make(chan struct{}), make(chan struct{})
+				var pause sync.Once
+				inst.getDevices = func() []DeviceInfo {
+					devices := append([]DeviceInfo(nil), base.devices...)
+					pause.Do(func() { close(captured); <-resume })
+					return devices
+				}
+				fc := NewFieldValueCache(context.Background(), inst, time.Second)
+				defer fc.Stop()
+				fc.values[deviceID] = map[dcgm.Short]dcgm.FieldValue_v1{fieldID: {FieldID: fieldID, TS: 1}}
+				getResult := fc.GetResult
+				if preserveFieldErrors {
+					getResult = fc.GetResultPreservingFieldErrors
+				}
+				type readResult struct {
+					values []DeviceFieldValues
+					err    error
+				}
+				read := make(chan readResult, 1)
+				go func() {
+					values, err := getResult([]dcgm.Short{fieldID})
+					read <- readResult{values: values, err: err}
+				}()
+				<-captured
+				resetDone := make(chan struct{})
+				go func() {
+					// Logical invalidation does not wait for the session gate.
+					inst.generation.Add(1)
+					<-inst.gate
+					fc.resetAfterReconnect()
+					base.devices = []DeviceInfo{{ID: deviceID, UUID: "GPU-after"}}
+					fc.mu.Lock()
+					fc.values[deviceID] = map[dcgm.Short]dcgm.FieldValue_v1{fieldID: {FieldID: fieldID, TS: 2}}
+					fc.mu.Unlock()
+					inst.generation.Add(1)
+					inst.gate <- struct{}{}
+					close(resetDone)
+				}()
+				synctest.Wait()
+				close(resume)
+				result := <-read
+				<-resetDone
+				require.ErrorIs(t, result.err, ErrDCGMUnavailable)
+				require.Empty(t, result.values, "a retired UUID must not label replacement samples")
+
+				values, err := getResult([]dcgm.Short{fieldID})
+				require.NoError(t, err)
+				require.Len(t, values, 1)
+				require.Equal(t, "GPU-after", values[0].UUID)
+				require.Len(t, values[0].Values, 1)
+				require.Equal(t, int64(2), values[0].Values[0].TS)
+			})
+		})
+	}
 }

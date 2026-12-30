@@ -401,6 +401,11 @@ func (fc *FieldValueCache) GetResultPreservingFieldErrors(fields []dcgm.Short) (
 }
 
 func (fc *FieldValueCache) getResult(fields []dcgm.Short, preserveFieldErrors bool) ([]DeviceFieldValues, error) {
+	// Reset callbacks take the session write gate, keeping device metadata and
+	// cached samples together. Logical invalidation is checked before returning.
+	release := AcquireSession(fc.instance)
+	defer release()
+	generation := SessionGeneration(fc.instance)
 	if err := ConnectionError(fc.instance); err != nil {
 		return nil, fmt.Errorf("DCGM instance not available: %w", err)
 	}
@@ -446,5 +451,8 @@ func (fc *FieldValueCache) getResult(fields []dcgm.Short, preserveFieldErrors bo
 		}
 	}
 
+	if generation != SessionGeneration(fc.instance) {
+		return nil, ErrDCGMUnavailable
+	}
 	return result, nil
 }
