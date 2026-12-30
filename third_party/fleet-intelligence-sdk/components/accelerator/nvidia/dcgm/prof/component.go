@@ -19,7 +19,6 @@ package prof
 import (
 	"context"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 
@@ -75,6 +74,7 @@ type component struct {
 	// failed. Check() returns Degraded with this reason rather than querying fields
 	// that were never successfully registered.
 	setupDegradedReason string
+	setupErr            error
 
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
@@ -83,6 +83,10 @@ type component struct {
 // New configures profiling collection without allocating native DCGM resources.
 // Check validates hardware support and sets up sampling watches when DCGM is ready.
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
+	if metricRegistrationErr != nil {
+		return nil, metricRegistrationErr
+	}
+
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	dcgmGroupNames := gpudInstance.DCGMGroupNames.WithDefaults()
 
@@ -123,6 +127,7 @@ func (c *component) resetAfterReconnect() {
 	c.fieldSetupComplete = false
 	c.watchedFields = nil
 	c.setupDegradedReason = ""
+	c.setupErr = nil
 }
 
 // setupFieldWatchingIfReady validates and registers fields. Caller holds setupMu.
@@ -133,9 +138,13 @@ func (c *component) setupFieldWatchingIfReady() {
 	if c.ctx.Err() != nil || c.fieldSetupComplete || c.dcgmInstance == nil || !c.dcgmInstance.DCGMExists() {
 		return
 	}
+	c.setupErr = nil
+	generation := nvidiadcgm.SessionGeneration(c.dcgmInstance)
+	defer func() { nvidiadcgm.ReportSessionError(c.dcgmInstance, generation, c.setupErr) }()
 
 	if c.fieldWatches != nil {
 		if err := c.fieldWatches.Close(); err != nil {
+			c.setupErr = err
 			c.setupDegradedReason = fmt.Sprintf("failed to clean up DCGM profiling field watching: %v", err)
 			return
 		}
@@ -154,7 +163,13 @@ func (c *component) setupFieldWatchingIfReady() {
 	// Use the first device for hardware validation. If field support can differ
 	// between GPUs, profiling will need per-device validation.
 	deviceID := devices[0].ID
-	validFields := newFieldValidator(deviceID).validateFields(profFields)
+	validator := newFieldValidator(deviceID)
+	if validator.err != nil && !profilingUnsupported(validator.err) {
+		c.setupErr = validator.err
+		c.setupDegradedReason = "failed to discover DCGM profiling fields"
+		return
+	}
+	validFields := validator.validateFields(profFields)
 	if len(validFields) == 0 {
 		// No supported fields is a terminal outcome under the existing profiling
 		// policy. Avoid repeating the same validation on every health check.
@@ -176,6 +191,7 @@ func (c *component) setupFieldWatchingIfReady() {
 	// Each retry uses the current hardware-validated fields after cleanup.
 	c.fieldWatches = nvidiadcgm.NewFieldWatches(validFields, c.healthCheckInterval, c.watchIntervals)
 	if err := c.fieldWatches.Setup(c.fieldGroupName, dcgm.GroupAllGPUs()); err != nil {
+		c.setupErr = err
 		c.setupDegradedReason = fmt.Sprintf("failed to set up DCGM profiling field watching: %v", err)
 		return
 	}
@@ -271,9 +287,10 @@ func (c *component) Close() error {
 // profilingReadInputs owns the selected fields and device inventory for one
 // setup generation. These inputs remain valid after reconnect resets the owner.
 type profilingReadInputs struct {
-	fields     []dcgm.Short
-	devices    []nvidiadcgm.DeviceInfo
-	generation uint64
+	fields            []dcgm.Short
+	devices           []nvidiadcgm.DeviceInfo
+	generation        uint64
+	sessionGeneration uint64
 }
 
 // Check separates setup, cached reads, and publication. Lifecycle locks belong
@@ -284,6 +301,9 @@ func (c *component) Check() components.CheckResult {
 	cr := &checkResult{}
 	inputs := c.prepareCheck(cr)
 	values, err := c.readCheck(inputs)
+	if c.ctx.Err() == nil {
+		nvidiadcgm.ReportSessionError(c.dcgmInstance, inputs.sessionGeneration, err)
+	}
 	return c.publishCheck(inputs, values, err, cr)
 }
 
@@ -295,7 +315,7 @@ func (c *component) prepareCheck(cr *checkResult) profilingReadInputs {
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
 	cr.ts = time.Now().UTC()
-	inputs := profilingReadInputs{generation: c.resetGeneration}
+	inputs := profilingReadInputs{generation: c.resetGeneration, sessionGeneration: nvidiadcgm.SessionGeneration(c.dcgmInstance)}
 	if c.ctx.Err() != nil {
 		return inputs
 	}
@@ -322,6 +342,7 @@ func (c *component) prepareCheck(cr *checkResult) profilingReadInputs {
 	if setupDegradedReason != "" {
 		cr.health = apiv1.HealthStateTypeDegraded
 		cr.reason = setupDegradedReason
+		cr.err = c.setupErr
 		return inputs
 	}
 	if len(watchedFields) == 0 {
@@ -335,8 +356,8 @@ func (c *component) prepareCheck(cr *checkResult) profilingReadInputs {
 	return inputs
 }
 
-// readCheck holds no lifecycle locks. Active-check fatal errors retain their
-// restart policy, while canceled checks discard late teardown errors.
+// readCheck holds no lifecycle locks. Session failures are returned to the
+// generation-aware recovery owner; canceled checks discard late teardown errors.
 func (c *component) readCheck(inputs profilingReadInputs) ([][]dcgm.FieldValue_v1, error) {
 	values := make([][]dcgm.FieldValue_v1, len(inputs.devices))
 	var readErr error
@@ -358,15 +379,9 @@ func (c *component) readCheck(inputs profilingReadInputs) ([][]dcgm.FieldValue_v
 			break
 		}
 		if err != nil {
-			// Fatal errors retain precedence over a reconnect generation change.
-			// Check for fatal errors that require restart
-			if nvidiadcgm.IsRestartRequired(err) {
-				log.Logger.Errorw("DCGM fatal error, exiting for restart",
-					"component", "prof",
-					"deviceID", device.ID,
-					"error", err,
-					"action", "systemd/k8s will restart agent and recreate DCGM resources")
-				os.Exit(1)
+			if nvidiadcgm.IsSessionRecoveryRequired(err) {
+				readErr = err
+				break
 			}
 
 			// Check if this is a transient error (benign, skip)
@@ -394,7 +409,7 @@ func (c *component) publishCheck(inputs profilingReadInputs, values [][]dcgm.Fie
 	defer release()
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
-	if c.ctx.Err() == nil && inputs.generation == c.resetGeneration && len(inputs.fields) > 0 {
+	if c.ctx.Err() == nil && inputs.generation == c.resetGeneration && inputs.sessionGeneration == nvidiadcgm.SessionGeneration(c.dcgmInstance) && len(inputs.fields) > 0 {
 		for i, device := range inputs.devices {
 			// Only current-generation values may update public gauges.
 			for _, val := range values[i] {
@@ -524,7 +539,7 @@ func (c *component) publishCheck(inputs profilingReadInputs, values [][]dcgm.Fie
 	c.lastMu.Lock()
 	defer c.lastMu.Unlock()
 	// Close can cancel during gauge publication, so check cancellation again.
-	if c.ctx.Err() != nil || inputs.generation != c.resetGeneration {
+	if c.ctx.Err() != nil || inputs.generation != c.resetGeneration || inputs.sessionGeneration != nvidiadcgm.SessionGeneration(c.dcgmInstance) {
 		if c.lastCheckResult != nil {
 			return c.lastCheckResult
 		}
@@ -601,6 +616,7 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		Reason:    cr.reason,
 		Error:     cr.getError(),
 		Health:    cr.health,
+		ExtraInfo: nvidiadcgm.ErrorDetails(cr.err),
 	}
 
 	return apiv1.HealthStates{state}

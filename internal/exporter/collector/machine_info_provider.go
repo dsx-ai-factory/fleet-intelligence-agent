@@ -30,7 +30,7 @@ const (
 	defaultMachineInfoStaleAfter = 5 * time.Minute
 )
 
-var getMachineInfo = machineinfo.GetMachineInfo
+var getMachineInfo = machineinfo.GetMachineInfoWithInstance
 
 type machineInfoProvider interface {
 	Get() (*machineinfo.MachineInfo, bool)
@@ -98,7 +98,7 @@ func (p *cachedMachineInfoProvider) RefreshAsync(parent context.Context) {
 			p.markInitialRefreshDone()
 		}()
 
-		info, err := getMachineInfo(p.dcgmInstance.GetDevices())
+		info, err := getMachineInfo(p.dcgmInstance)
 		if err != nil {
 			log.Logger.Warnw("Machine info refresh failed", "error", err)
 			return

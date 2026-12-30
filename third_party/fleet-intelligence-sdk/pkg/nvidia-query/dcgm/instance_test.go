@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
@@ -416,14 +418,19 @@ func TestNewWithContextReturnsNoOpOnTimeout(t *testing.T) {
 		t.Fatalf("expected no-op instance after timeout")
 	}
 
-	// Shutdown cancels retries but does not join a candidate connection. Wait
-	// until its mock was entered before restoring the global function below.
+	// A timed-out Go waiter cannot cancel the original native call. No fresh
+	// initialization may start until that call returns and releases its owner.
+	select {
+	case <-reconnectEntered:
+		t.Fatal("background initialization overlapped the timed-out native call")
+	default:
+	}
+	close(blocker)
 	select {
 	case <-reconnectEntered:
 	case <-time.After(time.Second):
-		t.Fatal("background reconnect did not enter its mock")
+		t.Fatal("background reconnect did not resume after native cleanup")
 	}
-	close(blocker)
 	select {
 	case <-lateInstance.shutdownCh:
 	case <-time.After(time.Second):
@@ -484,103 +491,61 @@ func TestNewOnceWithContextReturnsNoOpAndCleansUpLateInstance(t *testing.T) {
 }
 
 func TestReconnectingInstanceReplaysDeferredState(t *testing.T) {
-	originalNewConnectedInstanceFunc := newConnectedInstanceFunc
-	defer func() {
-		newConnectedInstanceFunc = originalNewConnectedInstanceFunc
-	}()
-
+	original := newConnectedInstanceFunc
+	defer func() { newConnectedInstanceFunc = original }()
 	mock := newMockTrackingInstance()
-	newConnectedInstanceFunc = func() (Instance, error) {
-		return mock, nil
-	}
-
-	reconnectingInst := newReconnectingInstance(NewNoOp(), time.Hour)
-	defer reconnectingInst.Shutdown()
-
-	if err := reconnectingInst.AddHealthWatch(dcgm.DCGM_HEALTH_WATCH_PCIE); err != nil {
-		t.Fatalf("AddHealthWatch() failed: %v", err)
-	}
+	newConnectedInstanceFunc = func() (Instance, error) { return mock, nil }
+	inst := recoveryTestInstance(NewNoOp())
+	require.NoError(t, inst.AddHealthWatch(dcgm.DCGM_HEALTH_WATCH_PCIE))
 	fields := []dcgm.Short{dcgm.DCGM_FI_DEV_FB_FREE, dcgm.DCGM_FI_DEV_FB_USED}
-	if err := reconnectingInst.AddFieldsToWatch(fields); err != nil {
-		t.Fatalf("AddFieldsToWatch() failed: %v", err)
-	}
-	if err := reconnectingInst.AddEntityToGroup(3); err != nil {
-		t.Fatalf("AddEntityToGroup() failed: %v", err)
-	}
-
-	internalInst := reconnectingInst.(*reconnectingInstance)
-	if err := internalInst.reconnectNow(); err != nil {
-		t.Fatalf("reconnectNow() failed: %v", err)
-	}
-
-	if !reconnectingInst.DCGMExists() {
-		t.Fatalf("expected reconnecting instance to report DCGM available")
-	}
-	if mock.watchedSystems != dcgm.DCGM_HEALTH_WATCH_PCIE {
-		t.Fatalf("expected watched systems 0x%x, got 0x%x", dcgm.DCGM_HEALTH_WATCH_PCIE, mock.watchedSystems)
-	}
-	if _, ok := mock.entities[3]; !ok {
-		t.Fatalf("expected entity 3 to be replayed to connected instance")
-	}
-	if len(mock.watchedFields) != len(fields) {
-		t.Fatalf("expected %d watched fields, got %d", len(fields), len(mock.watchedFields))
-	}
+	require.NoError(t, inst.AddFieldsToWatch(fields))
+	require.NoError(t, inst.AddEntityToGroup(3))
+	stop := runRecoveryWorker(t, inst)
+	defer stop()
+	require.Eventually(t, inst.DCGMExists, time.Second, time.Millisecond)
+	require.Equal(t, dcgm.DCGM_HEALTH_WATCH_PCIE, mock.watchedSystems)
+	require.Contains(t, mock.entities, uint(3))
+	require.Len(t, mock.watchedFields, len(fields))
 	for _, field := range fields {
-		if _, ok := mock.watchedFields[field]; !ok {
-			t.Fatalf("expected watched field %d to be replayed", field)
-		}
+		require.Contains(t, mock.watchedFields, field)
 	}
 }
 
 func TestReconnectingInstanceRetriesDeviceEnumerationFailure(t *testing.T) {
-	originalNewConnectedInstanceFunc := newConnectedInstanceFunc
-	t.Cleanup(func() {
-		newConnectedInstanceFunc = originalNewConnectedInstanceFunc
-	})
-
-	expectedErr := errors.New("enumeration failed")
-	wantDevices := []DeviceInfo{{ID: 3, UUID: "GPU-reconnected"}}
-	connected := newMockTrackingInstance()
-	connected.devices = wantDevices
-	attempts := 0
-	newConnectedInstanceFunc = func() (Instance, error) {
-		attempts++
-		if attempts == 1 {
-			return nil, expectedErr
+	synctest.Test(t, func(t *testing.T) {
+		original := newConnectedInstanceFunc
+		defer func() { newConnectedInstanceFunc = original }()
+		expectedErr := errors.New("enumeration failed")
+		wantDevices := []DeviceInfo{{ID: 3, UUID: "GPU-reconnected"}}
+		connected := newMockTrackingInstance()
+		connected.devices = wantDevices
+		firstAttempt := make(chan struct{})
+		attempts := 0
+		newConnectedInstanceFunc = func() (Instance, error) {
+			attempts++
+			if attempts == 1 {
+				close(firstAttempt)
+				return nil, expectedErr
+			}
+			return connected, nil
 		}
-		return connected, nil
-	}
-
-	inst := &reconnectingInstance{
-		current:           NewNoOp(),
-		watchedFields:     make(map[dcgm.Short]struct{}),
-		groupEntities:     make(map[uint]struct{}),
-		reconnectInterval: time.Hour,
-		stopCh:            make(chan struct{}),
-	}
-	defer inst.Shutdown()
-
-	if err := inst.reconnectNow(); !errors.Is(err, expectedErr) {
-		t.Fatalf("first reconnectNow() error = %v, want %v", err, expectedErr)
-	}
-	if inst.DCGMExists() {
-		t.Fatal("failed reconnect replaced the no-op instance")
-	}
-
-	if err := inst.reconnectNow(); err != nil {
-		t.Fatalf("second reconnectNow() error = %v, want nil", err)
-	}
-	if !inst.DCGMExists() {
-		t.Fatal("successful reconnect did not install the connected instance")
-	}
-	if got := inst.GetDevices(); !slices.Equal(got, wantDevices) {
-		t.Fatalf("GetDevices() = %+v, want %+v", got, wantDevices)
-	}
+		inst := recoveryTestInstance(NewNoOp())
+		stop := runRecoveryWorker(t, inst)
+		defer stop()
+		<-firstAttempt
+		require.False(t, inst.DCGMExists(), "failed enumeration must not publish a session")
+		inst.wake()
+		synctest.Wait()
+		require.False(t, inst.DCGMExists(), "wake must respect the retry interval")
+		time.Sleep(inst.reconnectInterval)
+		synctest.Wait()
+		require.True(t, inst.DCGMExists())
+		require.Equal(t, wantDevices, inst.GetDevices())
+	})
 }
 
 func TestReconnectingInstanceReturnsDeferredWatchedFields(t *testing.T) {
-	reconnectingInst := newReconnectingInstance(NewNoOp(), time.Hour)
-	defer reconnectingInst.Shutdown()
+	reconnectingInst := Instance(recoveryTestInstance(NewNoOp()))
 
 	fields := []dcgm.Short{dcgm.DCGM_FI_DEV_FB_FREE, dcgm.DCGM_FI_DEV_FB_USED}
 	if err := reconnectingInst.AddFieldsToWatch(fields); err != nil {
@@ -604,137 +569,84 @@ func TestReconnectingInstanceReturnsDeferredWatchedFields(t *testing.T) {
 }
 
 func TestReconnectingInstanceInvokesReconnectCallbacks(t *testing.T) {
-	originalNewConnectedInstanceFunc := newConnectedInstanceFunc
-	defer func() {
-		newConnectedInstanceFunc = originalNewConnectedInstanceFunc
-	}()
-
-	mock := newMockTrackingInstance()
-	newConnectedInstanceFunc = func() (Instance, error) {
-		return mock, nil
-	}
-
-	reconnectingInst := newReconnectingInstance(NewNoOp(), time.Hour)
-	defer reconnectingInst.Shutdown()
-
-	internalInst := reconnectingInst.(*reconnectingInstance)
-	callbackCount := 0
-	internalInst.RegisterReconnectCallback(func() {
-		callbackCount++
-	})
-
-	if err := internalInst.reconnectNow(); err != nil {
-		t.Fatalf("reconnectNow() failed: %v", err)
-	}
-
-	if callbackCount != 1 {
-		t.Fatalf("expected reconnect callback to run once, got %d", callbackCount)
-	}
+	original := newConnectedInstanceFunc
+	defer func() { newConnectedInstanceFunc = original }()
+	newConnectedInstanceFunc = func() (Instance, error) { return newMockTrackingInstance(), nil }
+	inst := recoveryTestInstance(NewNoOp())
+	var callbackCount atomic.Int32
+	inst.RegisterReconnectCallback(func() { callbackCount.Add(1) })
+	stop := runRecoveryWorker(t, inst)
+	defer stop()
+	require.Eventually(t, inst.DCGMExists, time.Second, time.Millisecond)
+	require.Equal(t, int32(1), callbackCount.Load())
 }
 
 func TestReconnectingInstanceDoesNotDropRegistrationsDuringReplay(t *testing.T) {
-	originalNewConnectedInstanceFunc := newConnectedInstanceFunc
-	defer func() {
-		newConnectedInstanceFunc = originalNewConnectedInstanceFunc
-	}()
-
+	original := newConnectedInstanceFunc
+	defer func() { newConnectedInstanceFunc = original }()
 	mock := newBlockingReplayMockInstance()
-	newConnectedInstanceFunc = func() (Instance, error) {
-		return mock, nil
-	}
-
-	internalInst := &reconnectingInstance{
-		current:           NewNoOp(),
-		watchedFields:     make(map[dcgm.Short]struct{}),
-		groupEntities:     make(map[uint]struct{}),
-		reconnectInterval: time.Hour,
-		stopCh:            make(chan struct{}),
-	}
-	defer internalInst.Shutdown()
-
-	if err := internalInst.AddHealthWatch(dcgm.DCGM_HEALTH_WATCH_PCIE); err != nil {
-		t.Fatalf("AddHealthWatch(PCIE) failed: %v", err)
-	}
-
-	reconnectErrCh := make(chan error, 1)
-	go func() {
-		reconnectErrCh <- internalInst.reconnectNow()
-	}()
-
+	newConnectedInstanceFunc = func() (Instance, error) { return mock, nil }
+	inst := recoveryTestInstance(NewNoOp())
+	require.NoError(t, inst.AddHealthWatch(dcgm.DCGM_HEALTH_WATCH_PCIE))
+	stop := runRecoveryWorker(t, inst)
+	defer stop()
+	resume := sync.OnceFunc(func() { close(mock.unblockFirstAddHealth) })
+	defer resume()
 	<-mock.firstAddHealthStarted
-
-	addErrCh := make(chan error, 1)
-	go func() {
-		addErrCh <- internalInst.AddHealthWatch(dcgm.DCGM_HEALTH_WATCH_THERMAL)
-	}()
-
+	addErr := make(chan error, 1)
+	go func() { addErr <- inst.AddHealthWatch(dcgm.DCGM_HEALTH_WATCH_THERMAL) }()
 	select {
-	case err := <-addErrCh:
-		t.Fatalf("expected AddHealthWatch to wait for reconnect swap, got early return: %v", err)
+	case err := <-addErr:
+		t.Fatalf("registration returned before replay finished: %v", err)
 	case <-time.After(50 * time.Millisecond):
-		// expected: blocked until reconnect replay + swap complete
 	}
-
-	close(mock.unblockFirstAddHealth)
-
-	if err := <-reconnectErrCh; err != nil {
-		t.Fatalf("reconnectNow() failed: %v", err)
-	}
-	if err := <-addErrCh; err != nil {
-		t.Fatalf("AddHealthWatch(THERMAL) failed: %v", err)
-	}
-
-	expectedSystems := dcgm.DCGM_HEALTH_WATCH_PCIE | dcgm.DCGM_HEALTH_WATCH_THERMAL
-	if mock.watchedSystems != expectedSystems {
-		t.Fatalf("expected watched systems 0x%x after replay window, got 0x%x", expectedSystems, mock.watchedSystems)
-	}
+	resume()
+	require.NoError(t, <-addErr)
+	require.Eventually(t, inst.DCGMExists, time.Second, time.Millisecond)
+	require.Equal(t, dcgm.DCGM_HEALTH_WATCH_PCIE|dcgm.DCGM_HEALTH_WATCH_THERMAL, mock.watchedSystems)
 }
 
 func TestReconnectingInstanceAbortsInFlightReconnectOnShutdown(t *testing.T) {
-	originalNewConnectedInstanceFunc := newConnectedInstanceFunc
-	defer func() {
-		newConnectedInstanceFunc = originalNewConnectedInstanceFunc
-	}()
-
-	started := make(chan struct{})
-	release := make(chan struct{})
-	mock := newMockTrackingInstance()
-	newConnectedInstanceFunc = func() (Instance, error) {
-		close(started)
-		<-release
-		return mock, nil
-	}
-
-	internalInst := &reconnectingInstance{
-		current:           NewNoOp(),
-		watchedFields:     make(map[dcgm.Short]struct{}),
-		groupEntities:     make(map[uint]struct{}),
-		reconnectInterval: time.Hour,
-		stopCh:            make(chan struct{}),
-	}
-
-	reconnectErrCh := make(chan error, 1)
-	go func() {
-		reconnectErrCh <- internalInst.reconnectNow()
-	}()
-
-	<-started
-	shutdownErr := internalInst.Shutdown()
-	if shutdownErr != nil {
-		t.Fatalf("Shutdown() failed: %v", shutdownErr)
-	}
-	close(release)
-
-	reconnectErr := <-reconnectErrCh
-	if !errors.Is(reconnectErr, errReconnectAborted) {
-		t.Fatalf("expected reconnect to abort with %v, got %v", errReconnectAborted, reconnectErr)
-	}
-
-	internalInst.currentMu.RLock()
-	defer internalInst.currentMu.RUnlock()
-	if internalInst.current != nil {
-		t.Fatalf("expected current instance to remain nil after shutdown")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		original := newConnectedInstanceFunc
+		defer func() { newConnectedInstanceFunc = original }()
+		started, release := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		candidate := newShutdownTrackingInstance()
+		newConnectedInstanceFunc = func() (Instance, error) {
+			close(started)
+			<-release
+			return candidate, nil
+		}
+		inst := recoveryTestInstance(NewNoOp())
+		stop := runRecoveryWorker(t, inst)
+		defer stop()
+		defer resume()
+		<-started
+		shutdown := make(chan error, 1)
+		go func() { shutdown <- inst.Shutdown() }()
+		synctest.Wait()
+		require.ErrorIs(t, ConnectionError(inst), ErrDCGMUnavailable)
+		require.Empty(t, shutdown, "shutdown must wait for the initializing candidate")
+		time.Sleep(dcgmShutdownTimeout)
+		synctest.Wait()
+		require.ErrorIs(t, <-shutdown, context.DeadlineExceeded)
+		select {
+		case <-candidate.shutdownCh:
+			t.Fatal("shutdown released a candidate still being initialized")
+		default:
+		}
+		resume()
+		stop()
+		select {
+		case <-candidate.shutdownCh:
+		default:
+			t.Fatal("worker did not clean up the candidate after shutdown")
+		}
+		inst.lifecycleMu.Lock()
+		defer inst.lifecycleMu.Unlock()
+		require.Nil(t, inst.current, "a late candidate must not be published after shutdown")
+	})
 }
 
 func TestNewWithContextReturnsUnderlyingError(t *testing.T) {
@@ -1135,20 +1047,17 @@ func (i *readReferenceInstance) retainLibraryForRead() (func(), error) {
 	i.retained++
 	return func() { i.released++ }, i.retainErr
 }
-func TestRetainLibraryForReadForwardsToCurrentInstance(t *testing.T) {
+func TestManagedReadLeaseUsesOwnersExistingReference(t *testing.T) {
 	native := &readReferenceInstance{Instance: NewNoOp()}
-	inst := &reconnectingInstance{current: native}
-	gate := AcquireSession(inst)
+	inst := recoveryTestInstance(native)
+	stop := runRecoveryWorker(t, inst)
+	defer stop()
 	release, err := RetainLibraryForRead(inst)
 	require.NoError(t, err)
-	gate()
-	inst.sessionMu.Lock()
-	inst.current = NewNoOp()
-	inst.sessionMu.Unlock()
-	require.Equal(t, 1, native.retained)
-	require.Zero(t, native.released)
+	require.Zero(t, native.retained, "the managed owner already keeps its library loaded")
 	release()
-	require.Equal(t, 1, native.released)
+	release()
+	require.Zero(t, native.released)
 }
 
 func TestNativeReadReferenceSurvivesOwnerShutdown(t *testing.T) {
@@ -1173,8 +1082,7 @@ func TestNativeReadReferenceSurvivesOwnerShutdown(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// A blocked cached read must retain its library but release currentMu, allowing
-// both session replacement and shutdown to proceed without waiting for the RPC.
+// A blocked read keeps its owner alive while logical invalidation stays responsive.
 type blockingEntityReadOwner struct {
 	readReferenceInstance
 	entered chan struct{}
@@ -1193,66 +1101,90 @@ func (i *blockingEntityReadOwner) enrichDeviceInventoryIfIncomplete() error {
 	return nil
 }
 
-func TestEntityReadsDoNotBlockReconnectOrShutdown(t *testing.T) {
+func TestEntityReadsAllowInvalidationAndBoundedShutdown(t *testing.T) {
 	for _, query := range []string{"cached values", "inventory"} {
 		for _, action := range []string{"reconnect", "shutdown"} {
 			t.Run(query+"/"+action, func(t *testing.T) {
-				owner := &blockingEntityReadOwner{readReferenceInstance: readReferenceInstance{Instance: NewNoOp()}, entered: make(chan struct{}), resume: make(chan struct{})}
-				unblock := sync.OnceFunc(func() { close(owner.resume) })
-				inst := &reconnectingInstance{current: owner, stopCh: make(chan struct{})}
-				defer inst.Shutdown()
-				defer unblock()
-				original := newConnectedInstanceFunc
-				newConnectedInstanceFunc = func() (Instance, error) { return NewNoOp(), nil }
-				defer func() { newConnectedInstanceFunc = original }()
-				read := make(chan error, 1)
-				go func() {
-					if query == "inventory" {
-						read <- inst.enrichDeviceInventoryIfIncomplete()
-					} else {
-						_, err := inst.GetLatestValuesForFields(0, []dcgm.Short{100})
-						read <- err
+				synctest.Test(t, func(t *testing.T) {
+					native := newShutdownTrackingInstance()
+					owner := &blockingEntityReadOwner{
+						readReferenceInstance: readReferenceInstance{Instance: native},
+						entered:               make(chan struct{}), resume: make(chan struct{}),
 					}
-				}()
-				<-owner.entered
-				completed := make(chan error, 1)
-				go func() {
+					unblock := sync.OnceFunc(func() { close(owner.resume) })
+					inst := recoveryTestInstance(owner)
+					original := newConnectedInstanceFunc
+					newConnectedInstanceFunc = func() (Instance, error) { return newMockTrackingInstance(), nil }
+					defer func() { newConnectedInstanceFunc = original }()
+					stop := runRecoveryWorker(t, inst)
+					defer stop()
+					defer unblock()
+					read := make(chan error, 1)
+					go func() {
+						if query == "inventory" {
+							read <- inst.enrichDeviceInventoryIfIncomplete()
+						} else {
+							_, err := inst.GetLatestValuesForFields(0, []dcgm.Short{100})
+							read <- err
+						}
+					}()
+					<-owner.entered
+					completed := make(chan error, 1)
+					go func() {
+						if action == "reconnect" {
+							ReportSessionError(inst, SessionGeneration(inst), errors.New("error code -21"))
+							completed <- nil
+						} else {
+							completed <- inst.Shutdown()
+						}
+					}()
+					synctest.Wait()
+					require.ErrorIs(t, ConnectionError(inst), ErrDCGMUnavailable)
 					if action == "reconnect" {
-						completed <- inst.reconnectNow()
+						require.NoError(t, <-completed)
 					} else {
-						completed <- inst.Shutdown()
+						require.Empty(t, completed, "shutdown must wait for the active native read")
+						time.Sleep(dcgmShutdownTimeout)
+						synctest.Wait()
+						require.ErrorIs(t, <-completed, context.DeadlineExceeded)
 					}
-				}()
-				select {
-				case err := <-completed:
-					require.NoError(t, err)
-				case <-time.After(2 * time.Second):
+					select {
+					case <-native.shutdownCh:
+						t.Fatal("worker released the native owner before the read finished")
+					default:
+					}
+					require.Zero(t, owner.retained, "managed reads need no extra native reference")
 					unblock()
-					<-read
-					<-completed
-					t.Fatal("entity read blocked instance lifecycle")
-				}
-				require.Equal(t, 1, owner.retained)
-				require.Zero(t, owner.released, "library must stay retained while the native read is running")
-				unblock()
-				require.NoError(t, <-read)
-				require.Equal(t, 1, owner.released)
+					require.ErrorIs(t, <-read, ErrDCGMUnavailable, "old native results must not escape invalidation")
+					synctest.Wait()
+					if action == "reconnect" {
+						require.True(t, inst.DCGMExists())
+					} else {
+						stop()
+					}
+					select {
+					case <-native.shutdownCh:
+					default:
+						t.Fatal("worker did not release the old native owner")
+					}
+				})
 			})
 		}
 	}
 }
 
 func TestEntityReadAfterShutdownReturnsUnavailable(t *testing.T) {
-	inst := &reconnectingInstance{current: NewNoOp(), stopCh: make(chan struct{})}
+	inst := recoveryTestInstance(newRecoveryTestOwner())
+	stop := runRecoveryWorker(t, inst)
+	defer stop()
 	require.NoError(t, inst.Shutdown())
 	_, err := ReadEntityValues(inst, dcgm.FE_CPU, 0, []dcgm.Short{1110})
-	require.ErrorContains(t, err, "DCGM is not available")
+	require.ErrorIs(t, err, ErrDCGMUnavailable)
 }
 
-func TestReadReferenceFailureReleasesPartialReference(t *testing.T) {
+func TestFixedReadReferenceFailureReleasesPartialReference(t *testing.T) {
 	native := &readReferenceInstance{Instance: NewNoOp(), retainErr: fmt.Errorf("retain failed")}
-	inst := &reconnectingInstance{current: native}
-	release, err := RetainLibraryForRead(inst)
+	release, err := RetainLibraryForRead(native)
 	require.EqualError(t, err, "retain failed")
 	require.Nil(t, release)
 	require.Equal(t, 1, native.retained)

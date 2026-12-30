@@ -106,7 +106,38 @@ flowchart TD
 
 ## Dependency and failure behavior
 
-- If DCGM is unavailable, DCGM-backed GPU components degrade while non-DCGM components can continue.
+- If DCGM is unavailable on a GPU host, DCGM-backed components report `Degraded`
+  while non-DCGM components continue. Health exports retain the native failure
+  message and stable DCGM status details in the existing error and extra-info fields.
+- The component registry applies the same connection-health policy to daemon
+  reporting and one-time scans. Once connected, health checks retain their
+  existing startup and missing-data behavior; there is no additional requirement
+  to wait for usable samples before reporting health.
+- Invalid DCGM sessions recover inside the agent. One background worker retires
+  the failed session, waits for its in-flight native calls to finish, and
+  reconnects to an existing host engine. FI does not start the host engine or
+  restart its own process as part of this recovery.
+- Reconnect attempts have a 30-second cooldown after each attempt finishes,
+  including successful attempts. Failed sessions are invalidated and retired
+  before waiting for that deadline; collector error notifications cannot
+  bypass the cooldown.
+- Managed DCGM shutdown rejects new operations immediately and waits up to
+  10 seconds for the recovery worker's native cleanup. If that wait expires,
+  it returns a timeout error; the daemon logs a warning and continues shutdown.
+  Native teardown is never forced while calls remain active.
+- Field, health, CPU, and profiling collectors discard retired results and
+  recreate their groups and watches for the new session.
+- DCGM metric vectors, including absolute counters, are reset when a session
+  retires and before a replacement session is published. Components keep their
+  existing polling loops and repopulate metrics through normal checks. This is
+  best-effort cleanup: an in-flight check can write after a reset, and a scrape
+  already in progress can still include old samples. A late series can persist
+  until another reset or, for a label set still collected, the next update.
+- A native call that never returns can delay safe reconnection. The agent keeps
+  serving its other functions; it does not unload the native library underneath
+  an active call or start overlapping retries. Recovery starts after an operation
+  reports a session error. A lone native call that hangs without returning an
+  error has no independent per-call watchdog.
 - If GPU runtime/device access is unavailable in Kubernetes, GPU-facing checks may fail or report degraded state.
 - If upstream signals recover, component health transitions back based on normal collection/evaluation cycles.
 

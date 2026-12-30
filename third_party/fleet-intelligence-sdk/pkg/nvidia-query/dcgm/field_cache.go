@@ -243,23 +243,25 @@ func (fc *FieldValueCache) Poll() error {
 	// membership has a complete snapshot. Sharing this cadence avoids a second
 	// background ticker and keeps reconnect responsible only for session setup.
 	if enricher, ok := fc.instance.(deviceInventoryEnricher); ok {
+		generation := SessionGeneration(fc.instance)
 		if err := enricher.enrichDeviceInventoryIfIncomplete(); err != nil {
-			exitForRestartIfRequired("device_inventory", err)
+			ReportSessionError(fc.instance, generation, err)
 			log.Logger.Warnw("DCGM device inventory enrichment retry failed", "error", err)
 		}
 	}
 
-	watchedFields, devices, resetGeneration, err := fc.preparePoll()
+	inputs, err := fc.preparePoll()
 	if err != nil {
+		ReportSessionError(fc.instance, inputs.sessionGeneration, err)
 		return err
 	}
+	watchedFields, devices := inputs.fields, inputs.devices
 	if len(watchedFields) == 0 {
 		return nil
 	}
 
 	newValues := make(map[uint][]dcgm.FieldValue_v1, len(devices))
 	var pollErr error
-	var restartErr error
 
 	for _, device := range devices {
 		if err := fc.ctx.Err(); err != nil {
@@ -267,10 +269,8 @@ func (fc *FieldValueCache) Poll() error {
 		}
 		fieldValues, err := fc.instance.GetLatestValuesForFields(device.ID, watchedFields)
 		if err != nil {
-			if IsRestartRequired(err) {
-				// Preserve the restart policy even if the cache is reset while
-				// this read is in progress. Cancellation is checked before exit.
-				restartErr = err
+			if IsSessionRecoveryRequired(err) {
+				pollErr = fmt.Errorf("device %d: %w", device.ID, err)
 				break
 			}
 
@@ -309,9 +309,14 @@ func (fc *FieldValueCache) Poll() error {
 	if err := fc.ctx.Err(); err != nil {
 		return err
 	}
-	exitForRestartIfRequired("field_cache", restartErr)
-	if resetGeneration != fc.resetGeneration {
+	if inputs.resetGeneration != fc.resetGeneration || inputs.sessionGeneration != SessionGeneration(fc.instance) {
 		return nil
+	}
+	if pollErr != nil {
+		ReportSessionError(fc.instance, inputs.sessionGeneration, pollErr)
+	}
+	if err := ConnectionError(fc.instance); err != nil {
+		return err
 	}
 	fc.mu.Lock()
 	// Publish the full batch under one lock. Replace old samples even when a
@@ -340,18 +345,35 @@ func (fc *FieldValueCache) Poll() error {
 
 // preparePoll pins the session while setting up watches and capturing immutable
 // read inputs. Its locks are released before the first cached-value RPC.
-func (fc *FieldValueCache) preparePoll() ([]dcgm.Short, []DeviceInfo, uint64, error) {
+func (fc *FieldValueCache) preparePoll() (fieldReadInputs, error) {
 	release := AcquireSession(fc.instance)
 	defer release()
 	fc.registrationMu.Lock()
 	defer fc.registrationMu.Unlock()
+	inputs := fieldReadInputs{
+		resetGeneration:   fc.resetGeneration,
+		sessionGeneration: SessionGeneration(fc.instance),
+	}
+	if err := ConnectionError(fc.instance); err != nil {
+		return inputs, err
+	}
 	if err := fc.setupLocked(); err != nil {
-		return nil, nil, 0, err
+		return inputs, err
 	}
 	if fc.fieldWatches == nil {
-		return nil, nil, fc.resetGeneration, nil
+		return inputs, nil
 	}
-	return fc.fieldWatches.Fields(), fc.instance.GetDevices(), fc.resetGeneration, nil
+	inputs.fields = fc.fieldWatches.Fields()
+	inputs.devices = fc.instance.GetDevices()
+	return inputs, nil
+}
+
+// fieldReadInputs binds a cached-read batch to its setup and native session owners.
+type fieldReadInputs struct {
+	fields            []dcgm.Short
+	devices           []DeviceInfo
+	resetGeneration   uint64
+	sessionGeneration uint64
 }
 
 // DeviceFieldValues represents field values for a single device with metadata.
@@ -379,6 +401,15 @@ func (fc *FieldValueCache) GetResultPreservingFieldErrors(fields []dcgm.Short) (
 }
 
 func (fc *FieldValueCache) getResult(fields []dcgm.Short, preserveFieldErrors bool) ([]DeviceFieldValues, error) {
+	// Reset callbacks take the session write gate, keeping device metadata and
+	// cached samples together. Logical invalidation is checked before returning.
+	release := AcquireSession(fc.instance)
+	defer release()
+	generation := SessionGeneration(fc.instance)
+	if err := ConnectionError(fc.instance); err != nil {
+		return nil, fmt.Errorf("DCGM instance not available: %w", err)
+	}
+	devices := fc.instance.GetDevices()
 	fc.mu.RLock()
 	defer fc.mu.RUnlock()
 
@@ -386,11 +417,6 @@ func (fc *FieldValueCache) getResult(fields []dcgm.Short, preserveFieldErrors bo
 		return nil, fc.lastError
 	}
 
-	if fc.instance == nil {
-		return nil, fmt.Errorf("DCGM instance not available")
-	}
-
-	devices := fc.instance.GetDevices()
 	result := make([]DeviceFieldValues, 0, len(devices))
 
 	for _, device := range devices {
@@ -425,5 +451,8 @@ func (fc *FieldValueCache) getResult(fields []dcgm.Short, preserveFieldErrors bo
 		}
 	}
 
+	if generation != SessionGeneration(fc.instance) {
+		return nil, ErrDCGMUnavailable
+	}
 	return result, nil
 }

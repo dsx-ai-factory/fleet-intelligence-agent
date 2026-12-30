@@ -164,7 +164,7 @@ func TestCachedMachineInfoProvider_DeduplicatesConcurrentRefresh(t *testing.T) {
 
 	var calls atomic.Int32
 	blocker := make(chan struct{})
-	getMachineInfo = func([]nvidiadcgm.DeviceInfo) (*machineinfo.MachineInfo, error) {
+	getMachineInfo = func(nvidiadcgm.Instance) (*machineinfo.MachineInfo, error) {
 		calls.Add(1)
 		<-blocker
 		return &machineinfo.MachineInfo{Hostname: "refreshed"}, nil

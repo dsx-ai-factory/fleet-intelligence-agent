@@ -16,6 +16,7 @@
 package dcgm
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -105,5 +106,26 @@ func TestRecoveryErrorClassifiers(t *testing.T) {
 	}
 	if !IsResetRequiredError(resetRequired) || IsResetRequiredError(gpuLost) || IsResetRequiredError(other) {
 		t.Fatal("IsResetRequiredError did not distinguish reset-required status")
+	}
+}
+
+func TestSessionRecoveryClassifiesTypedWrappedAndTextErrors(t *testing.T) {
+	lost := &dcgm.Error{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID}
+	for _, err := range []error{
+		lost,
+		fmt.Errorf("health check: %w", lost),
+		errors.New("error connecting to nv-hostengine: Host engine connection invalid/disconnected"),
+		errors.New("error watching fields: Field is not being watched"),
+		errors.New("error creating group: Setting not configured"),
+		errors.Join(&dcgm.Error{Code: dcgm.DCGM_ST_NO_DATA}, fmt.Errorf("cleanup: %w", lost)),
+	} {
+		if !IsSessionRecoveryRequired(err) || !IsRestartRequired(err) {
+			t.Errorf("session recovery was not requested for %v", err)
+		}
+	}
+	for _, err := range []error{nil, errors.New("connection trouble"), errors.New("not watched"), &dcgm.Error{Code: dcgm.DCGM_ST_TIMEOUT}} {
+		if IsSessionRecoveryRequired(err) {
+			t.Errorf("unexpected session recovery for %v", err)
+		}
 	}
 }

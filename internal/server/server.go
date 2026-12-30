@@ -476,7 +476,7 @@ func (s *Server) startInventoryLoop(
 
 	source := inventorysource.NewMachineInfoSourceWithAgentConfig(
 		inventoryMachineInfoCollectorFunc(func(context.Context) (*machineinfo.MachineInfo, error) {
-			return machineinfo.GetMachineInfo(dcgmInstance.GetDevices())
+			return machineinfo.GetMachineInfoWithInstance(dcgmInstance)
 		}),
 		&inventory.AgentConfig{
 			TotalComponents:             int64(len(allComponents)),

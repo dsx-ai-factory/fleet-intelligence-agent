@@ -42,6 +42,11 @@ type HealthCache struct {
 	results    map[dcgm.HealthSystem]SystemHealthResult
 	lastUpdate time.Time
 	lastError  error
+	// resetGeneration prevents late native responses from restoring retired results.
+	resetGeneration uint64
+	// pollMu bounds native work to one in-flight health poll per cache.
+	pollMu sync.Mutex
+	check  func(Instance) (*dcgm.HealthResponse, error)
 
 	// Configuration
 	pollInterval time.Duration
@@ -51,13 +56,28 @@ type HealthCache struct {
 // NewHealthCache creates a new health cache that will poll the given DCGM instance.
 func NewHealthCache(ctx context.Context, instance Instance, pollInterval time.Duration) *HealthCache {
 	cctx, ccancel := context.WithCancel(ctx)
-	return &HealthCache{
+	hc := &HealthCache{
 		ctx:          cctx,
 		cancel:       ccancel,
 		instance:     instance,
 		results:      make(map[dcgm.HealthSystem]SystemHealthResult),
 		pollInterval: pollInterval,
+		check:        healthCheckDirect,
 	}
+	if registrar, ok := instance.(reconnectCallbackRegistrar); ok {
+		registrar.RegisterReconnectCallback(hc.resetAfterReconnect)
+	}
+	return hc
+}
+
+// resetAfterReconnect invalidates cached health at each session transition.
+func (hc *HealthCache) resetAfterReconnect() {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	hc.resetGeneration++
+	clear(hc.results)
+	hc.lastError = nil
+	hc.lastUpdate = time.Time{}
 }
 
 // Start begins background polling of DCGM health status.
@@ -110,6 +130,11 @@ func (hc *HealthCache) pollLoop() {
 // This is useful for both initial polling (called by Start) and
 // one-time checks in scan mode where background polling is not needed.
 func (hc *HealthCache) Poll() error {
+	hc.pollMu.Lock()
+	defer hc.pollMu.Unlock()
+	if err := hc.ctx.Err(); err != nil {
+		return err
+	}
 	if hc.instance == nil {
 		return fmt.Errorf("DCGM instance is nil")
 	}
@@ -120,14 +145,31 @@ func (hc *HealthCache) Poll() error {
 		log.Logger.Debugw("DCGM not available yet, skipping health check poll")
 		return nil
 	}
+	release := AcquireSession(hc.instance)
+	sessionGeneration := SessionGeneration(hc.instance)
+	hc.mu.RLock()
+	resetGeneration := hc.resetGeneration
+	hc.mu.RUnlock()
+	release()
 
 	// Perform health check on the group
 	// This performs passive health checks for all registered systems
-	healthResp, err := healthCheckDirect(hc.instance)
+	healthResp, err := hc.check(hc.instance)
+	if err := hc.ctx.Err(); err != nil {
+		return err
+	}
+	release = AcquireSession(hc.instance)
+	defer release()
+	hc.mu.RLock()
+	stale := resetGeneration != hc.resetGeneration
+	hc.mu.RUnlock()
+	if stale || sessionGeneration != SessionGeneration(hc.instance) {
+		return nil
+	}
 	if err != nil {
 		wrappedErr := fmt.Errorf("failed to perform DCGM health check: %w", err)
 
-		exitForRestartIfRequired("health_cache", err)
+		ReportSessionError(hc.instance, sessionGeneration, err)
 
 		// Check if this is a transient error (benign, don't store)
 		if errors.Is(err, errTransientGroupNotReady) || IsTransientError(err) {
@@ -145,6 +187,9 @@ func (hc *HealthCache) Poll() error {
 		hc.mu.Unlock()
 
 		return wrappedErr
+	}
+	if err := ConnectionError(hc.instance); err != nil {
+		return err
 	}
 
 	// Parse the response and cache per-system results
@@ -207,11 +252,12 @@ func (hc *HealthCache) Poll() error {
 	hc.results = newResults
 	hc.lastUpdate = time.Now()
 	hc.lastError = nil
+	updated := hc.lastUpdate
 	hc.mu.Unlock()
 
 	log.Logger.Debugw("DCGM health check completed and cached",
 		"systems", len(newResults),
-		"age", time.Since(hc.lastUpdate))
+		"age", time.Since(updated))
 
 	return nil
 }
@@ -220,6 +266,9 @@ func (hc *HealthCache) Poll() error {
 // If no cached data exists, it returns PASS with no incidents.
 // Returns a defensive copy of the incidents slice to prevent race conditions.
 func (hc *HealthCache) GetResult(system dcgm.HealthSystem) (dcgm.HealthResult, []dcgm.Incident, error) {
+	if err := ConnectionError(hc.instance); err != nil {
+		return dcgm.DCGM_HEALTH_RESULT_FAIL, nil, err
+	}
 	hc.mu.RLock()
 	defer hc.mu.RUnlock()
 
@@ -252,15 +301,28 @@ func (hc *HealthCache) GetLastUpdateTime() time.Time {
 // the instance's own caching layer.
 func healthCheckDirect(inst Instance) (*dcgm.HealthResponse, error) {
 	release := AcquireSession(inst)
-	defer release()
+	if err := ConnectionError(inst); err != nil {
+		release()
+		return nil, err
+	}
+	generation := SessionGeneration(inst)
 	groupHandle := inst.GetGroupHandle()
 	if groupHandle.GetHandle() == 0 {
+		release()
 		return nil, fmt.Errorf("%w: DCGM group handle is not initialized", errTransientGroupNotReady)
+	}
+	finishRead, err := RetainLibraryForRead(inst)
+	release()
+	if err != nil {
+		ReportSessionError(inst, generation, err)
+		return nil, err
 	}
 
 	// Call DCGM health check directly on the group
 	healthResp, err := dcgm.HealthCheck(groupHandle)
+	finishRead()
 	if err != nil {
+		ReportSessionError(inst, generation, err)
 		return nil, fmt.Errorf("failed to perform DCGM health check: %w", err)
 	}
 

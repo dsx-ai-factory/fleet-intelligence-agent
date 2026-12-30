@@ -78,6 +78,7 @@ type component struct {
 
 	// setupDegradedReason records group or watch setup errors until setup succeeds.
 	setupDegradedReason string
+	setupErr            error
 
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
@@ -86,6 +87,10 @@ type component struct {
 // New configures CPU collection without allocating native DCGM resources.
 // Check discovers CPU entities and sets up their sampling watches when DCGM is ready.
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
+	if metricRegistrationErr != nil {
+		return nil, metricRegistrationErr
+	}
+
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	dcgmGroupNames := gpudInstance.DCGMGroupNames.WithDefaults()
 
@@ -120,11 +125,14 @@ func (c *component) resetAfterReconnect() {
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
 	c.resetGeneration++
-	c.fieldWatches.Reset()
+	if c.fieldWatches != nil {
+		c.fieldWatches.Reset()
+	}
 	c.cpuGroupHandle = dcgm.GroupHandle{}
 	c.cpuEntities = nil
 	c.fieldSetupComplete = false
 	c.setupDegradedReason = ""
+	c.setupErr = nil
 }
 
 // setupFieldWatchingIfReady discovers CPUs and registers their watches.
@@ -135,18 +143,25 @@ func (c *component) setupFieldWatchingIfReady() {
 	if c.ctx.Err() != nil || c.fieldSetupComplete || c.dcgmInstance == nil || !c.dcgmInstance.DCGMExists() {
 		return
 	}
+	c.setupErr = nil
+	generation := nvidiadcgm.SessionGeneration(c.dcgmInstance)
+	defer func() { nvidiadcgm.ReportSessionError(c.dcgmInstance, generation, c.setupErr) }()
+
 	if err := c.fieldWatches.Close(); err != nil {
+		c.setupErr = err
 		c.setupDegradedReason = fmt.Sprintf("failed to clean up DCGM CPU field watching: %v", err)
 		return
 	}
 	// A failed destroy retains its handle. Retry cleanup before allocating a group.
 	if err := c.cleanupCPUGroupLocked(); err != nil {
+		c.setupErr = err
 		c.setupDegradedReason = fmt.Sprintf("failed to clean up DCGM CPU group: %v", err)
 		return
 	}
 
 	cpuEntities, err := dcgm.GetEntityGroupEntities(dcgm.FE_CPU)
 	if err != nil {
+		c.setupErr = err
 		c.handleCPUDiscoveryError(err)
 		return
 	}
@@ -162,6 +177,7 @@ func (c *component) setupFieldWatchingIfReady() {
 
 	cpuGroupHandle, err := dcgm.CreateGroup(c.cpuGroupName)
 	if err != nil {
+		c.setupErr = err
 		c.setupDegradedReason = fmt.Sprintf("failed to create DCGM CPU group: %v", err)
 		return
 	}
@@ -181,6 +197,7 @@ func (c *component) setupFieldWatchingIfReady() {
 			return
 		}
 		if err := dcgm.AddEntityToGroup(cpuGroupHandle, dcgm.FE_CPU, cpuID); err != nil {
+			c.setupErr = err
 			c.setupDegradedReason = fmt.Sprintf("failed to add CPU to DCGM group: %v", err)
 			return
 		}
@@ -191,6 +208,7 @@ func (c *component) setupFieldWatchingIfReady() {
 	// Start sampling the CPU fields. On failure, the deferred cleanup above
 	// releases partial resources.
 	if err := c.fieldWatches.Setup(c.fieldGroupName, cpuGroupHandle); err != nil {
+		c.setupErr = err
 		c.setupDegradedReason = fmt.Sprintf("failed to set up DCGM CPU field watching: %v", err)
 		return
 	}
@@ -202,11 +220,13 @@ func (c *component) setupFieldWatchingIfReady() {
 // handleCPUDiscoveryError distinguishes optional CPU-monitoring support from a
 // discovery failure. The caller holds setupMu and supplies a non-nil error.
 func (c *component) handleCPUDiscoveryError(err error) {
+	c.setupErr = err
 	// GetEntityGroupEntities formats DCGM's error text without preserving its
 	// status code. Match only known unavailability messages; other errors retry.
 	message := strings.TrimPrefix(err.Error(), "error getting entity count: ")
 	switch message {
 	case cpuModuleNotLoadedMessage, cpuNotSupportedMessage:
+		c.setupErr = nil
 		c.fieldSetupComplete = true
 		c.setupDegradedReason = ""
 		log.Logger.Infow("CPU monitoring not available", "reason", err.Error())
@@ -309,8 +329,9 @@ func (c *component) Close() error {
 
 // cpuReadInputs is an immutable snapshot of one setup generation.
 type cpuReadInputs struct {
-	entities   []uint
-	generation uint64
+	entities          []uint
+	generation        uint64
+	sessionGeneration uint64
 }
 
 // Check prepares a snapshot, performs periodic reads without lifecycle locks,
@@ -321,8 +342,11 @@ func (c *component) Check() components.CheckResult {
 	defer c.checkMu.Unlock()
 	cr := &checkResult{}
 	inputs := c.prepareCheck(cr)
-	values := c.readCheck(inputs)
-	return c.publishCheck(inputs, values, cr)
+	values, readErr := c.readCheck(inputs)
+	if c.ctx.Err() == nil {
+		nvidiadcgm.ReportSessionError(c.dcgmInstance, inputs.sessionGeneration, readErr)
+	}
+	return c.publishCheck(inputs, values, readErr, cr)
 }
 
 // prepareCheck owns both lifecycle locks only while setting up and taking a
@@ -333,7 +357,7 @@ func (c *component) prepareCheck(cr *checkResult) cpuReadInputs {
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
 	cr.ts = time.Now().UTC()
-	inputs := cpuReadInputs{generation: c.resetGeneration}
+	inputs := cpuReadInputs{generation: c.resetGeneration, sessionGeneration: nvidiadcgm.SessionGeneration(c.dcgmInstance)}
 	if c.ctx.Err() != nil {
 		return inputs
 	}
@@ -354,6 +378,7 @@ func (c *component) prepareCheck(cr *checkResult) cpuReadInputs {
 	if c.setupDegradedReason != "" {
 		cr.health = apiv1.HealthStateTypeDegraded
 		cr.reason = c.setupDegradedReason
+		cr.err = c.setupErr
 		return inputs
 	}
 
@@ -375,7 +400,8 @@ func (c *component) prepareCheck(cr *checkResult) cpuReadInputs {
 
 // readCheck uses entity IDs and field IDs, not native group handles. The shared
 // read layer keeps the library loaded for each call without pinning a session.
-func (c *component) readCheck(inputs cpuReadInputs) [][]dcgm.FieldValue_v1 {
+func (c *component) readCheck(inputs cpuReadInputs) ([][]dcgm.FieldValue_v1, error) {
+	var readErr error
 	values := make([][]dcgm.FieldValue_v1, len(inputs.entities))
 	for i, id := range inputs.entities {
 		if c.ctx.Err() != nil {
@@ -384,21 +410,28 @@ func (c *component) readCheck(inputs cpuReadInputs) [][]dcgm.FieldValue_v1 {
 		fields, err := c.readFields(dcgm.FE_CPU, id, cpuLevelFields)
 		if err != nil {
 			log.Logger.Warnw("failed to get CPU-level fields", "cpuID", id, "error", err)
+			if nvidiadcgm.IsSessionRecoveryRequired(err) {
+				readErr = err
+				break
+			}
+			if readErr == nil || nvidiadcgm.IsUnhealthyAPIError(err) {
+				readErr = err
+			}
 			continue
 		}
 		values[i] = fields
 	}
-	return values
+	return values, readErr
 }
 
 // publishCheck protects the generation check, gauge updates, and assessment
 // publication as one operation. Cancellation retains the last full assessment.
-func (c *component) publishCheck(inputs cpuReadInputs, values [][]dcgm.FieldValue_v1, cr *checkResult) components.CheckResult {
+func (c *component) publishCheck(inputs cpuReadInputs, values [][]dcgm.FieldValue_v1, readErr error, cr *checkResult) components.CheckResult {
 	release := nvidiadcgm.AcquireSession(c.dcgmInstance)
 	defer release()
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
-	if c.ctx.Err() == nil && inputs.generation == c.resetGeneration && len(inputs.entities) > 0 {
+	if c.ctx.Err() == nil && inputs.generation == c.resetGeneration && inputs.sessionGeneration == nvidiadcgm.SessionGeneration(c.dcgmInstance) && len(inputs.entities) > 0 {
 		for i, cpuID := range inputs.entities {
 			cpuIDStr := fmt.Sprintf("cpu-%d", cpuID)
 			for _, fieldValue := range values[i] {
@@ -422,15 +455,23 @@ func (c *component) publishCheck(inputs cpuReadInputs, values [][]dcgm.FieldValu
 			}
 		}
 
-		// CPU read errors retain the existing informational Healthy policy.
-		cr.health = apiv1.HealthStateTypeHealthy
-		cr.reason = "CPU metrics collected successfully"
+		cr.err = readErr
+		if readErr != nil {
+			cr.health = apiv1.HealthStateTypeDegraded
+			cr.reason = "failed to get DCGM CPU fields"
+			if nvidiadcgm.IsUnhealthyAPIError(readErr) {
+				cr.health = apiv1.HealthStateTypeUnhealthy
+			}
+		} else {
+			cr.health = apiv1.HealthStateTypeHealthy
+			cr.reason = "CPU metrics collected successfully"
+		}
 	}
 
 	c.lastMu.Lock()
 	defer c.lastMu.Unlock()
 	// Close can cancel during gauge publication, so check cancellation again.
-	if c.ctx.Err() != nil || inputs.generation != c.resetGeneration {
+	if c.ctx.Err() != nil || inputs.generation != c.resetGeneration || inputs.sessionGeneration != nvidiadcgm.SessionGeneration(c.dcgmInstance) {
 		if c.lastCheckResult != nil {
 			return c.lastCheckResult
 		}
@@ -507,6 +548,7 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		Reason:    cr.reason,
 		Error:     cr.getError(),
 		Health:    cr.health,
+		ExtraInfo: nvidiadcgm.ErrorDetails(cr.err),
 	}
 
 	return apiv1.HealthStates{state}

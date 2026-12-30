@@ -40,6 +40,8 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricRegistrationErr error
+
 func init() {
-	pkgmetrics.MustRegister(metricDCGMFIDevInforomConfigValid)
+	metricRegistrationErr = pkgmetrics.RegisterForComponent(Name, metricDCGMFIDevInforomConfigValid)
 }

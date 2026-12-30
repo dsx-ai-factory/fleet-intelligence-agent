@@ -216,7 +216,7 @@ func Scan(ctx context.Context, opts ...Option) error {
 		log.Logger.Warnw("DCGM field value poll failed", "error", err)
 	}
 
-	mi, err := machineinfo.GetMachineInfo(dcgmInstance.GetDevices())
+	mi, err := machineinfo.GetMachineInfoWithInstance(dcgmInstance)
 	if err != nil {
 		return err
 	}

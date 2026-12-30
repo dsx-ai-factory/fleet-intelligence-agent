@@ -54,7 +54,7 @@ type Component struct {
 
 // All returns all available components with their default enable/disable state
 func All() []Component {
-	return []Component{
+	all := []Component{
 		// NVIDIA GPU Components - all enabled by default
 		{
 			Name:             componentsinfiniband.Name,
@@ -175,6 +175,10 @@ func All() []Component {
 			EnabledByDefault: true,
 		},
 	}
+	for i := range all {
+		all[i].InitFunc = withDCGMOutput(all[i].InitFunc)
+	}
+	return all
 }
 
 // GetEnabledComponents returns only the components that should be enabled by default
