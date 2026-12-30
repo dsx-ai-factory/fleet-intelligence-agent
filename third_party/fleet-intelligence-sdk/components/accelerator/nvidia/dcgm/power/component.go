@@ -62,6 +62,10 @@ type component struct {
 }
 
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
+	if metricRegistrationErr != nil {
+		return nil, metricRegistrationErr
+	}
+
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 
 	healthCheckInterval := defaultHealthCheckInterval

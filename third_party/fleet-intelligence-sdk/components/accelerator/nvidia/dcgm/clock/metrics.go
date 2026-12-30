@@ -25,9 +25,9 @@ import (
 
 // clockFields defines the DCGM fields to monitor for clock metrics
 var clockFields = []dcgm.Short{
-	dcgm.DCGM_FI_DEV_SM_CLOCK,              // SM clock for the device
-	dcgm.DCGM_FI_DEV_MEM_CLOCK,             // Memory clock for the device
-	dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS,  // Clock event reasons bitmask
+	dcgm.DCGM_FI_DEV_SM_CLOCK,             // SM clock for the device
+	dcgm.DCGM_FI_DEV_MEM_CLOCK,            // Memory clock for the device
+	dcgm.DCGM_FI_DEV_CLOCKS_EVENT_REASONS, // Clock event reasons bitmask
 }
 
 var (
@@ -66,8 +66,10 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricRegistrationErr error
+
 func init() {
-	pkgmetrics.MustRegister(
+	metricRegistrationErr = pkgmetrics.RegisterForComponent(Name,
 		metricDCGMFIDevSMClock,
 		metricDCGMFIDevMemClock,
 		metricDCGMFIDevClocksEventReasons,
