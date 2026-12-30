@@ -127,6 +127,12 @@ flowchart TD
   Native teardown is never forced while calls remain active.
 - Field, health, CPU, and profiling collectors discard retired results and
   recreate their groups and watches for the new session.
+- DCGM metric vectors, including absolute counters, are reset when a session
+  retires and before a replacement session is published. Components keep their
+  existing polling loops and repopulate metrics through normal checks. This is
+  best-effort cleanup: an in-flight check can write after a reset, and a scrape
+  already in progress can still include old samples. A late series can persist
+  until another reset or, for a label set still collected, the next update.
 - A native call that never returns can delay safe reconnection. The agent keeps
   serving its other functions; it does not unload the native library underneath
   an active call or start overlapping retries. Recovery starts after an operation

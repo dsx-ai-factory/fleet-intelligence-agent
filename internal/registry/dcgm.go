@@ -25,6 +25,7 @@ import (
 	apiv1 "github.com/NVIDIA/fleet-intelligence-sdk/api/v1"
 	"github.com/NVIDIA/fleet-intelligence-sdk/components"
 	persistence "github.com/NVIDIA/fleet-intelligence-sdk/components/accelerator/nvidia/persistence-mode"
+	pkgmetrics "github.com/NVIDIA/fleet-intelligence-sdk/pkg/metrics"
 	nvidiadcgm "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -70,6 +71,12 @@ func withDCGMOutput(init components.InitFunc) components.InitFunc {
 		}
 		ctx, cancel := context.WithCancel(gpud.RootCtx)
 		c := &dcgmComponent{Component: raw, gpud: gpud, ctx: ctx, cancel: cancel}
+		if registrar, ok := gpud.DCGMInstance.(interface{ RegisterReconnectCallback(func()) }); ok {
+			// Clear old series at retirement and before the replacement is published.
+			// A Check already in flight can still write after this reset.
+			name := raw.Name()
+			registrar.RegisterReconnectCallback(func() { pkgmetrics.ResetComponent(name) })
+		}
 		if fault, ok := raw.(faultInjectable); ok {
 			return &faultDCGMComponent{dcgmComponent: c, fault: fault}, nil
 		}
