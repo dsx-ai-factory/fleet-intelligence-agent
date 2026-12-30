@@ -106,7 +106,13 @@ flowchart TD
 
 ## Dependency and failure behavior
 
-- If DCGM is unavailable, DCGM-backed GPU components degrade while non-DCGM components can continue.
+- If DCGM is unavailable on a GPU host, DCGM-backed components report `Degraded`
+  while non-DCGM components continue. Health exports retain the native failure
+  message and stable DCGM status details in the existing error and extra-info fields.
+- The component registry applies the same connection-health policy to daemon
+  reporting and one-time scans. Once connected, health checks retain their
+  existing startup and missing-data behavior; there is no additional requirement
+  to wait for usable samples before reporting health.
 - Invalid DCGM sessions recover inside the agent. One background worker retires
   the failed session, waits for its in-flight native calls to finish, and
   reconnects to an existing host engine. FI does not start the host engine or
