@@ -37,6 +37,7 @@ const defaultDCGMGroupName = "fleetint-default-health"
 // nativeDrainWarningAfter bounds how long retirement waits silently. Expiry
 // reports a stuck native call but never unloads its library or overlaps Init.
 const nativeDrainWarningAfter = 30 * time.Second
+const dcgmShutdownTimeout = 10 * time.Second
 
 var dcgmReconnectInterval = defaultDCGMReconnectInterval
 var errReconnectAborted = errors.New("dcgm reconnect aborted")
@@ -93,7 +94,12 @@ type Instance interface {
 	// GetDevices returns the cached list of GPU devices.
 	GetDevices() []DeviceInfo
 
-	// Shutdown shuts down the DCGM library.
+	// Shutdown stops the instance. Managed instances immediately reject new
+	// operations, then wait up to ten seconds for their recovery worker's cleanup.
+	// Call without holding session or collector locks. A timeout never forces
+	// native teardown; worker cleanup can continue while the process is alive.
+	// A separate timed-out startup initializer is not owned by the worker and
+	// is not covered by this wait.
 	Shutdown() error
 }
 
@@ -652,6 +658,7 @@ type reconnectingInstance struct {
 	groupName         string
 	stopCh            chan struct{}
 	wakeCh            chan struct{}
+	workerDone        chan struct{}
 	shutdownOnce      sync.Once
 }
 
@@ -759,6 +766,7 @@ func newReconnectingInstanceWithGroupName(initial Instance, reconnectInterval ti
 		groupName:         groupName,
 		stopCh:            make(chan struct{}),
 		wakeCh:            make(chan struct{}, 1),
+		workerDone:        make(chan struct{}),
 		generation:        1,
 	}
 	if !initial.DCGMExists() {
@@ -774,8 +782,11 @@ func newReconnectingInstanceWithGroupName(initial Instance, reconnectInterval ti
 // reconnectLoop is the sole automatic retry worker. A stuck native call can
 // delay this worker, but cannot create overlapping native ownership or retries.
 func (inst *reconnectingInstance) reconnectLoop() {
-	// Keep retirement in this worker so cleanup cannot race with a reconnect.
-	defer inst.retireCurrent()
+	// Signal completion only after the worker's final native retirement.
+	defer func() {
+		inst.retireCurrent()
+		close(inst.workerDone)
+	}()
 	ticker := time.NewTicker(inst.reconnectInterval)
 	defer ticker.Stop()
 	attempt := func() {
@@ -1120,8 +1131,8 @@ func (inst *reconnectingInstance) GetDevices() []DeviceInfo {
 	return inst.current.GetDevices()
 }
 
-// Shutdown stops new operations immediately. The recovery worker cleans up
-// after active native calls finish; a blocked C call cannot safely be canceled.
+// Shutdown immediately rejects new operations, then waits for worker-owned
+// cleanup or a bounded timeout. It never forces teardown of active native calls.
 func (inst *reconnectingInstance) Shutdown() error {
 	inst.shutdownOnce.Do(func() {
 		inst.lifecycleMu.Lock()
@@ -1134,7 +1145,19 @@ func (inst *reconnectingInstance) Shutdown() error {
 		}
 		inst.lifecycleMu.Unlock()
 	})
-	return nil
+	select {
+	case <-inst.workerDone:
+		return nil
+	default:
+	}
+	timer := time.NewTimer(dcgmShutdownTimeout)
+	defer timer.Stop()
+	select {
+	case <-inst.workerDone:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("DCGM recovery worker cleanup timed out: %w", context.DeadlineExceeded)
+	}
 }
 
 var _ Instance = &noOpInstance{}

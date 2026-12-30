@@ -111,6 +111,10 @@ flowchart TD
   the failed session, waits for its in-flight native calls to finish, and
   reconnects to an existing host engine. FI does not start the host engine or
   restart its own process as part of this recovery.
+- Managed DCGM shutdown rejects new operations immediately and waits up to
+  10 seconds for the recovery worker's native cleanup. If that wait expires,
+  it returns a timeout error; the daemon logs a warning and continues shutdown.
+  Native teardown is never forced while calls remain active.
 - Field, health, CPU, and profiling collectors discard retired results and
   recreate their groups and watches for the new session.
 - A native call that never returns can delay safe reconnection. The agent keeps

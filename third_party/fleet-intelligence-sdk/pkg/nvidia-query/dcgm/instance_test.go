@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
@@ -539,7 +540,6 @@ func TestReconnectingInstanceRetriesDeviceEnumerationFailure(t *testing.T) {
 
 func TestReconnectingInstanceReturnsDeferredWatchedFields(t *testing.T) {
 	reconnectingInst := Instance(recoveryTestInstance(NewNoOp()))
-	defer reconnectingInst.Shutdown()
 
 	fields := []dcgm.Short{dcgm.DCGM_FI_DEV_FB_FREE, dcgm.DCGM_FI_DEV_FB_USED}
 	if err := reconnectingInst.AddFieldsToWatch(fields); err != nil {
@@ -601,40 +601,46 @@ func TestReconnectingInstanceDoesNotDropRegistrationsDuringReplay(t *testing.T) 
 }
 
 func TestReconnectingInstanceAbortsInFlightReconnectOnShutdown(t *testing.T) {
-	original := newConnectedInstanceFunc
-	defer func() { newConnectedInstanceFunc = original }()
-	started, release := make(chan struct{}), make(chan struct{})
-	resume := sync.OnceFunc(func() { close(release) })
-	candidate := newShutdownTrackingInstance()
-	newConnectedInstanceFunc = func() (Instance, error) {
-		close(started)
-		<-release
-		return candidate, nil
-	}
-	inst := recoveryTestInstance(NewNoOp())
-	stop := runRecoveryWorker(t, inst)
-	defer stop()
-	defer resume()
-	<-started
-	shutdown := make(chan error, 1)
-	go func() { shutdown <- inst.Shutdown() }()
-	select {
-	case err := <-shutdown:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("shutdown waited for native initialization")
-	}
-	require.ErrorIs(t, ConnectionError(inst), ErrDCGMUnavailable)
-	resume()
-	stop()
-	select {
-	case <-candidate.shutdownCh:
-	default:
-		t.Fatal("worker did not clean up the candidate after shutdown")
-	}
-	inst.lifecycleMu.Lock()
-	defer inst.lifecycleMu.Unlock()
-	require.Nil(t, inst.current, "a late candidate must not be published after shutdown")
+	synctest.Test(t, func(t *testing.T) {
+		original := newConnectedInstanceFunc
+		defer func() { newConnectedInstanceFunc = original }()
+		started, release := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		candidate := newShutdownTrackingInstance()
+		newConnectedInstanceFunc = func() (Instance, error) {
+			close(started)
+			<-release
+			return candidate, nil
+		}
+		inst := recoveryTestInstance(NewNoOp())
+		stop := runRecoveryWorker(t, inst)
+		defer stop()
+		defer resume()
+		<-started
+		shutdown := make(chan error, 1)
+		go func() { shutdown <- inst.Shutdown() }()
+		synctest.Wait()
+		require.ErrorIs(t, ConnectionError(inst), ErrDCGMUnavailable)
+		require.Empty(t, shutdown, "shutdown must wait for the initializing candidate")
+		time.Sleep(dcgmShutdownTimeout)
+		synctest.Wait()
+		require.ErrorIs(t, <-shutdown, context.DeadlineExceeded)
+		select {
+		case <-candidate.shutdownCh:
+			t.Fatal("shutdown released a candidate still being initialized")
+		default:
+		}
+		resume()
+		stop()
+		select {
+		case <-candidate.shutdownCh:
+		default:
+			t.Fatal("worker did not clean up the candidate after shutdown")
+		}
+		inst.lifecycleMu.Lock()
+		defer inst.lifecycleMu.Unlock()
+		require.Nil(t, inst.current, "a late candidate must not be published after shutdown")
+	})
 }
 
 func TestNewWithContextReturnsUnderlyingError(t *testing.T) {
@@ -1070,7 +1076,7 @@ func TestNativeReadReferenceSurvivesOwnerShutdown(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// A blocked read keeps its owner alive while status and shutdown stay responsive.
+// A blocked read keeps its owner alive while logical invalidation stays responsive.
 type blockingEntityReadOwner struct {
 	readReferenceInstance
 	entered chan struct{}
@@ -1089,67 +1095,73 @@ func (i *blockingEntityReadOwner) enrichDeviceInventoryIfIncomplete() error {
 	return nil
 }
 
-func TestEntityReadsDoNotBlockReconnectOrShutdown(t *testing.T) {
+func TestEntityReadsAllowInvalidationAndBoundedShutdown(t *testing.T) {
 	for _, query := range []string{"cached values", "inventory"} {
 		for _, action := range []string{"reconnect", "shutdown"} {
 			t.Run(query+"/"+action, func(t *testing.T) {
-				native := newShutdownTrackingInstance()
-				owner := &blockingEntityReadOwner{
-					readReferenceInstance: readReferenceInstance{Instance: native},
-					entered:               make(chan struct{}), resume: make(chan struct{}),
-				}
-				unblock := sync.OnceFunc(func() { close(owner.resume) })
-				inst := recoveryTestInstance(owner)
-				original := newConnectedInstanceFunc
-				newConnectedInstanceFunc = func() (Instance, error) { return newMockTrackingInstance(), nil }
-				defer func() { newConnectedInstanceFunc = original }()
-				stop := runRecoveryWorker(t, inst)
-				defer stop()
-				defer unblock()
-				read := make(chan error, 1)
-				go func() {
-					if query == "inventory" {
-						read <- inst.enrichDeviceInventoryIfIncomplete()
-					} else {
-						_, err := inst.GetLatestValuesForFields(0, []dcgm.Short{100})
-						read <- err
+				synctest.Test(t, func(t *testing.T) {
+					native := newShutdownTrackingInstance()
+					owner := &blockingEntityReadOwner{
+						readReferenceInstance: readReferenceInstance{Instance: native},
+						entered:               make(chan struct{}), resume: make(chan struct{}),
 					}
-				}()
-				<-owner.entered
-				completed := make(chan error, 1)
-				go func() {
+					unblock := sync.OnceFunc(func() { close(owner.resume) })
+					inst := recoveryTestInstance(owner)
+					original := newConnectedInstanceFunc
+					newConnectedInstanceFunc = func() (Instance, error) { return newMockTrackingInstance(), nil }
+					defer func() { newConnectedInstanceFunc = original }()
+					stop := runRecoveryWorker(t, inst)
+					defer stop()
+					defer unblock()
+					read := make(chan error, 1)
+					go func() {
+						if query == "inventory" {
+							read <- inst.enrichDeviceInventoryIfIncomplete()
+						} else {
+							_, err := inst.GetLatestValuesForFields(0, []dcgm.Short{100})
+							read <- err
+						}
+					}()
+					<-owner.entered
+					completed := make(chan error, 1)
+					go func() {
+						if action == "reconnect" {
+							ReportSessionError(inst, SessionGeneration(inst), errors.New("error code -21"))
+							completed <- nil
+						} else {
+							completed <- inst.Shutdown()
+						}
+					}()
+					synctest.Wait()
+					require.ErrorIs(t, ConnectionError(inst), ErrDCGMUnavailable)
 					if action == "reconnect" {
-						ReportSessionError(inst, SessionGeneration(inst), errors.New("error code -21"))
-						completed <- nil
+						require.NoError(t, <-completed)
 					} else {
-						completed <- inst.Shutdown()
+						require.Empty(t, completed, "shutdown must wait for the active native read")
+						time.Sleep(dcgmShutdownTimeout)
+						synctest.Wait()
+						require.ErrorIs(t, <-completed, context.DeadlineExceeded)
 					}
-				}()
-				select {
-				case err := <-completed:
-					require.NoError(t, err)
-				case <-time.After(time.Second):
-					t.Fatal("blocked native read prevented invalidation or shutdown")
-				}
-				require.ErrorIs(t, ConnectionError(inst), ErrDCGMUnavailable)
-				select {
-				case <-native.shutdownCh:
-					t.Fatal("worker released the native owner before the read finished")
-				default:
-				}
-				require.Zero(t, owner.retained, "managed reads need no extra native reference")
-				unblock()
-				require.ErrorIs(t, <-read, ErrDCGMUnavailable, "old native results must not escape invalidation")
-				if action == "reconnect" {
-					require.Eventually(t, inst.DCGMExists, time.Second, time.Millisecond)
-				} else {
-					stop()
-				}
-				select {
-				case <-native.shutdownCh:
-				default:
-					t.Fatal("worker did not release the old native owner")
-				}
+					select {
+					case <-native.shutdownCh:
+						t.Fatal("worker released the native owner before the read finished")
+					default:
+					}
+					require.Zero(t, owner.retained, "managed reads need no extra native reference")
+					unblock()
+					require.ErrorIs(t, <-read, ErrDCGMUnavailable, "old native results must not escape invalidation")
+					synctest.Wait()
+					if action == "reconnect" {
+						require.True(t, inst.DCGMExists())
+					} else {
+						stop()
+					}
+					select {
+					case <-native.shutdownCh:
+					default:
+						t.Fatal("worker did not release the old native owner")
+					}
+				})
 			})
 		}
 	}

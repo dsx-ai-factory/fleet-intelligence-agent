@@ -4,11 +4,13 @@
 package dcgm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	godcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
@@ -18,10 +20,11 @@ import (
 // recoveryTestOwner exposes bounded test controls without loading libdcgm.
 type recoveryTestOwner struct {
 	*mockTrackingInstance
-	read       func() ([]godcgm.FieldValue_v1, error)
-	shutdownCh chan struct{}
-	once       sync.Once
-	replayErr  error
+	read           func() ([]godcgm.FieldValue_v1, error)
+	shutdownCh     chan struct{}
+	once           sync.Once
+	replayErr      error
+	beforeShutdown func()
 }
 
 func newRecoveryTestOwner() *recoveryTestOwner {
@@ -43,7 +46,12 @@ func (owner *recoveryTestOwner) AddHealthWatch(system godcgm.HealthSystem) error
 }
 
 func (owner *recoveryTestOwner) Shutdown() error {
-	owner.once.Do(func() { close(owner.shutdownCh) })
+	owner.once.Do(func() {
+		if owner.beforeShutdown != nil {
+			owner.beforeShutdown()
+		}
+		close(owner.shutdownCh)
+	})
 	return nil
 }
 
@@ -56,27 +64,17 @@ func recoveryTestInstance(owner Instance) *reconnectingInstance {
 		groupEntities:     make(map[uint]struct{}),
 		stopCh:            make(chan struct{}),
 		wakeCh:            make(chan struct{}, 1),
+		workerDone:        make(chan struct{}),
 		reconnectInterval: time.Hour,
 		groupName:         defaultDCGMGroupName,
 	}
 }
 
-// runRecoveryWorker waits for cleanup before a test restores native factory hooks.
+// runRecoveryWorker starts the worker and waits for cleanup before restoring native hooks.
 func runRecoveryWorker(t *testing.T, inst *reconnectingInstance) func() {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		inst.reconnectLoop()
-	}()
-	return sync.OnceFunc(func() {
-		require.NoError(t, inst.Shutdown())
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("recovery worker did not finish native cleanup")
-		}
-	})
+	go inst.reconnectLoop()
+	return sync.OnceFunc(func() { require.NoError(t, inst.Shutdown()) })
 }
 
 func TestSessionRecoveryDrainsOldReadsBeforeFreshInitialization(t *testing.T) {
@@ -245,4 +243,130 @@ func TestNonSessionErrorsDoNotRetireConnection(t *testing.T) {
 			require.Equal(t, generation, SessionGeneration(inst))
 		})
 	}
+}
+
+func TestManagedShutdownBoundsReadDrainAndNativeCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner := newRecoveryTestOwner()
+		readStarted, releaseRead := make(chan struct{}), make(chan struct{})
+		cleanupStarted, releaseCleanup := make(chan struct{}), make(chan struct{})
+		resumeRead := sync.OnceFunc(func() { close(releaseRead) })
+		resumeCleanup := sync.OnceFunc(func() { close(releaseCleanup) })
+		owner.read = func() ([]godcgm.FieldValue_v1, error) {
+			close(readStarted)
+			<-releaseRead
+			return nil, nil
+		}
+		owner.beforeShutdown = func() {
+			close(cleanupStarted)
+			<-releaseCleanup
+		}
+		inst := newReconnectingInstance(owner, time.Hour)
+		defer func() {
+			resumeRead()
+			resumeCleanup()
+			require.NoError(t, inst.Shutdown())
+		}()
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := inst.GetLatestValuesForFields(0, []godcgm.Short{100})
+			readDone <- err
+		}()
+		<-readStarted
+
+		generation := SessionGeneration(inst)
+		shutdownDone := make(chan error, 3)
+		go func() { shutdownDone <- inst.Shutdown() }()
+		synctest.Wait()
+		require.False(t, inst.DCGMExists(), "invalidation must not wait for native reads")
+		require.Equal(t, generation+1, SessionGeneration(inst))
+		require.Empty(t, shutdownDone)
+		time.Sleep(dcgmShutdownTimeout - time.Nanosecond)
+		synctest.Wait()
+		require.Empty(t, shutdownDone)
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.ErrorIs(t, <-shutdownDone, context.DeadlineExceeded)
+		select {
+		case <-cleanupStarted:
+			t.Fatal("shutdown timeout started cleanup beneath the active read")
+		default:
+		}
+
+		resumeRead()
+		require.ErrorIs(t, <-readDone, ErrDCGMUnavailable)
+		<-cleanupStarted
+		go func() { shutdownDone <- inst.Shutdown() }()
+		synctest.Wait()
+		require.Empty(t, shutdownDone)
+		time.Sleep(dcgmShutdownTimeout)
+		synctest.Wait()
+		require.ErrorIs(t, <-shutdownDone, context.DeadlineExceeded)
+		select {
+		case <-owner.shutdownCh:
+			t.Fatal("shutdown timeout forced native cleanup to finish")
+		default:
+		}
+
+		for range 3 {
+			go func() { shutdownDone <- inst.Shutdown() }()
+		}
+		synctest.Wait()
+		require.Empty(t, shutdownDone, "completion must follow the actual owner cleanup")
+		resumeCleanup()
+		synctest.Wait()
+		for range 3 {
+			require.NoError(t, <-shutdownDone)
+		}
+		select {
+		case <-owner.shutdownCh:
+		default:
+			t.Fatal("shutdown returned before native cleanup")
+		}
+		completed := time.Now()
+		for range 3 {
+			require.NoError(t, inst.Shutdown())
+		}
+		require.Equal(t, completed, time.Now(), "completed shutdown must return immediately")
+		require.Equal(t, generation+1, SessionGeneration(inst), "repeated shutdown must not change state")
+	})
+}
+
+func TestConcurrentManagedShutdownCallsHaveIndependentTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner := newRecoveryTestOwner()
+		readStarted, releaseRead := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(releaseRead) })
+		owner.read = func() ([]godcgm.FieldValue_v1, error) {
+			close(readStarted)
+			<-releaseRead
+			return nil, nil
+		}
+		inst := newReconnectingInstance(owner, time.Hour)
+		defer func() { resume(); require.NoError(t, inst.Shutdown()) }()
+		readDone := make(chan error, 1)
+		go func() { _, err := inst.GetLatestValuesForFields(0, nil); readDone <- err }()
+		<-readStarted
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- inst.Shutdown() }()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		go func() { second <- inst.Shutdown() }()
+		synctest.Wait()
+		time.Sleep(dcgmShutdownTimeout - time.Second)
+		synctest.Wait()
+		require.ErrorIs(t, <-first, context.DeadlineExceeded)
+		require.Empty(t, second, "a later caller has its own timeout")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.ErrorIs(t, <-second, context.DeadlineExceeded)
+		select {
+		case <-owner.shutdownCh:
+			t.Fatal("concurrent shutdown timeout released an active native owner")
+		default:
+		}
+		resume()
+		require.ErrorIs(t, <-readDone, ErrDCGMUnavailable)
+		require.NoError(t, inst.Shutdown())
+	})
 }
