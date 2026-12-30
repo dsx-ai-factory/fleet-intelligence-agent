@@ -20,9 +20,13 @@ import (
 	"fmt"
 	"strings"
 
+	nvidiadcgm "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm"
 	dcgmendpoint "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm/endpoint"
 	godcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
 )
+
+var getHostengineVersionInfo = godcgm.GetHostengineVersionInfo
+var retainLibraryForRead = nvidiadcgm.RetainLibraryForRead
 
 // DetectHostengineVersion returns the DCGM HostEngine version for the current
 // environment. It initializes a standalone DCGM connection and extracts the
@@ -36,7 +40,7 @@ func DetectHostengineVersion() (string, error) {
 			continue
 		}
 
-		versionInfo, err := godcgm.GetHostengineVersionInfo()
+		versionInfo, err := getHostengineVersionInfo()
 		cleanup()
 		if err != nil {
 			initErrors = append(initErrors, fmt.Errorf("%s: %w", candidate.Address, err))
@@ -52,6 +56,40 @@ func DetectHostengineVersion() (string, error) {
 	return "", fmt.Errorf("failed to query any DCGM HostEngine endpoint: %w", errors.Join(initErrors...))
 }
 
+// DetectHostengineVersionWithInstance queries the active owner without opening
+// an independent DCGM connection. Its native lease must drain before recovery
+// can release the process-wide library and initialize a replacement session.
+func DetectHostengineVersionWithInstance(inst nvidiadcgm.Instance) (string, error) {
+	releaseSession := nvidiadcgm.AcquireSession(inst)
+	generation := nvidiadcgm.SessionGeneration(inst)
+	if err := nvidiadcgm.ConnectionError(inst); err != nil {
+		releaseSession()
+		return "", err
+	}
+	finishRead, err := retainLibraryForRead(inst)
+	releaseSession()
+	if err != nil {
+		return "", err
+	}
+
+	// Recovery keeps this session alive until finishRead marks the query as done.
+	// The setup lock is already released, so a blocked query won't hold it up.
+	versionInfo, err := getHostengineVersionInfo()
+	finishRead()
+	if err != nil {
+		nvidiadcgm.ReportSessionError(inst, generation, err)
+		return "", fmt.Errorf("query DCGM HostEngine version: %w", err)
+	}
+	if generation != nvidiadcgm.SessionGeneration(inst) {
+		return "", fmt.Errorf("%w: DCGM session changed during version query", nvidiadcgm.ErrDCGMUnavailable)
+	}
+	if err := nvidiadcgm.ConnectionError(inst); err != nil {
+		return "", err
+	}
+	return extractVersion(versionInfo.RawBuildInfoString)
+}
+
+// extractVersion reads the semantic version from DCGM's build information.
 func extractVersion(raw string) (string, error) {
 	for _, pair := range strings.Split(raw, ";") {
 		key, value, ok := strings.Cut(pair, ":")

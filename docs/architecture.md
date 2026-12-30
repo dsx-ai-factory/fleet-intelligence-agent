@@ -107,6 +107,17 @@ flowchart TD
 ## Dependency and failure behavior
 
 - If DCGM is unavailable, DCGM-backed GPU components degrade while non-DCGM components can continue.
+- Invalid DCGM sessions recover inside the agent. One background worker retires
+  the failed session, waits for its in-flight native calls to finish, and
+  reconnects to an existing host engine. FI does not start the host engine or
+  restart its own process as part of this recovery.
+- Field, health, CPU, and profiling collectors discard retired results and
+  recreate their groups and watches for the new session.
+- A native call that never returns can delay safe reconnection. The agent keeps
+  serving its other functions; it does not unload the native library underneath
+  an active call or start overlapping retries. Recovery starts after an operation
+  reports a session error. A lone native call that hangs without returning an
+  error has no independent per-call watchdog.
 - If GPU runtime/device access is unavailable in Kubernetes, GPU-facing checks may fail or report degraded state.
 - If upstream signals recover, component health transitions back based on normal collection/evaluation cycles.
 

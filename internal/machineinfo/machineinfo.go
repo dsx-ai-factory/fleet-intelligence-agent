@@ -36,6 +36,7 @@ import (
 )
 
 var getDCGMVersion = dcgmversion.DetectHostengineVersion
+var getDCGMVersionWithInstance = dcgmversion.DetectHostengineVersionWithInstance
 
 // MachineInfo is a custom struct that replaces GPUdVersion with AgentVersion.
 type MachineInfo struct {
@@ -80,6 +81,24 @@ type MachineInfo struct {
 
 // GetMachineInfo retrieves machine info and customizes it for Fleet Intelligence.
 func GetMachineInfo(devices []nvidiadcgm.DeviceInfo) (*MachineInfo, error) {
+	return getMachineInfo(devices, getDCGMVersion)
+}
+
+// GetMachineInfoWithInstance collects machine information while sharing the
+// runtime's DCGM owner. Version collection cannot initialize a second session
+// or keep a retired owner alive outside the managed native-read lifecycle.
+func GetMachineInfoWithInstance(inst nvidiadcgm.Instance) (*MachineInfo, error) {
+	var devices []nvidiadcgm.DeviceInfo
+	if inst != nil {
+		devices = inst.GetDevices()
+	}
+	return getMachineInfo(devices, func() (string, error) {
+		return getDCGMVersionWithInstance(inst)
+	})
+}
+
+// getMachineInfo combines host information with a best-effort version source.
+func getMachineInfo(devices []nvidiadcgm.DeviceInfo, dcgmVersionSource func() (string, error)) (*MachineInfo, error) {
 	gpudInfo, err := pkgmachineinfo.GetMachineInfo(devices)
 	if err != nil {
 		return nil, err
@@ -90,7 +109,7 @@ func GetMachineInfo(devices []nvidiadcgm.DeviceInfo) (*MachineInfo, error) {
 		gpudInfo.Hostname = hostname
 	}
 
-	dcgmVersion, _ := getDCGMVersion()
+	dcgmVersion, _ := dcgmVersionSource()
 
 	// Convert to our custom MachineInfo struct with the agent version.
 	return &MachineInfo{

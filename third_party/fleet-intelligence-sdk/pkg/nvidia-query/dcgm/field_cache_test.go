@@ -48,7 +48,7 @@ func TestFieldValueCache_SetupFailureStoresError(t *testing.T) {
 // is set (e.g., from a setup failure), GetResult() returns that error.
 func TestFieldValueCache_GetResultReturnsLastError(t *testing.T) {
 	ctx := context.Background()
-	fc := NewFieldValueCache(ctx, nil, time.Second)
+	fc := NewFieldValueCache(ctx, &mockDCGMInstance{dcgmExists: true}, time.Second)
 
 	// Manually set lastError to simulate a setup failure
 	fc.mu.Lock()

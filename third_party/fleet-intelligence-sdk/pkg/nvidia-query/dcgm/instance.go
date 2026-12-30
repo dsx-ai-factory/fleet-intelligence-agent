@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,8 +34,16 @@ var _ Instance = &instance{}
 const defaultDCGMReconnectInterval = 30 * time.Second
 const defaultDCGMGroupName = "fleetint-default-health"
 
+// nativeDrainWarningAfter bounds how long retirement waits silently. Expiry
+// reports a stuck native call but never unloads its library or overlaps Init.
+const nativeDrainWarningAfter = 30 * time.Second
+
 var dcgmReconnectInterval = defaultDCGMReconnectInterval
 var errReconnectAborted = errors.New("dcgm reconnect aborted")
+
+// nativeInitializationMu prevents a timed-out native initialization from
+// overlapping a subsequent attempt. A Go deadline cannot cancel a C call.
+var nativeInitializationMu sync.Mutex
 
 // allHealthSystems lists all DCGM health systems
 var allHealthSystems = []dcgm.HealthSystem{
@@ -102,10 +111,9 @@ func AcquireSession(instance Instance) func() {
 	return func() {}
 }
 
-// RetainLibraryForRead keeps go-dcgm's library loaded while a cached read runs
-// without the session gate. Reconnecting instances pin their current owner
-// during acquisition. Release the reference once after the read. This uses
-// go-dcgm's existing Init reference count. No mutex is held across the read.
+// RetainLibraryForRead keeps the library loaded until a cached read finishes.
+// Managed instances wait for these reads before shutting down their owner.
+// Fixed instances use go-dcgm's reference count. No mutex is held across the read.
 func RetainLibraryForRead(instance Instance) (func(), error) {
 	if retainer, ok := instance.(interface{ retainLibraryForRead() (func(), error) }); ok {
 		release, err := retainer.retainLibraryForRead()
@@ -122,33 +130,65 @@ func RetainLibraryForRead(instance Instance) (func(), error) {
 // The initialized owner keeps a reference alive, so Init does not reconnect.
 func (inst *instance) retainLibraryForRead() (func(), error) { return dcgm.Init(dcgm.Standalone) }
 
-// retainLibraryForRead forwards the reference request to the active owner.
-// currentMu is held only for this short acquisition, never for cached reads.
+// retainLibraryForRead keeps the active owner alive until the read finishes.
 func (inst *reconnectingInstance) retainLibraryForRead() (func(), error) {
-	owner, release, err := inst.retainReadOwner()
-	if err != nil {
-		return nil, err
-	}
-	if !owner.DCGMExists() {
-		release()
-		return nil, fmt.Errorf("DCGM is not available")
-	}
-	return release, nil
+	_, _, release, err := inst.retainReadOwnerGeneration()
+	return release, err
 }
 
 // ReadEntityValues reads DCGM's cached entity fields without holding a lifecycle
 // lock across the native call. Library ownership is acquired inside this layer.
 // The library reference outlives session replacement or shutdown if the read blocks.
 func ReadEntityValues(inst Instance, group dcgm.Field_Entity_Group, id uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+	if managed, ok := inst.(*reconnectingInstance); ok {
+		_, generation, release, err := managed.retainReadOwnerGeneration()
+		if err != nil {
+			return nil, err
+		}
+		values, err := dcgm.EntityGetLatestValues(group, id, fields)
+		release()
+		ReportSessionError(inst, generation, err)
+		if err == nil && SessionGeneration(inst) != generation {
+			return nil, ErrDCGMUnavailable
+		}
+		return values, err
+	}
 	if inst == nil || !inst.DCGMExists() {
 		return nil, fmt.Errorf("DCGM is not available")
 	}
-	releaseLibrary, err := RetainLibraryForRead(inst)
+	finishRead, err := RetainLibraryForRead(inst)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseLibrary()
+	defer finishRead()
 	return dcgm.EntityGetLatestValues(group, id, fields)
+}
+
+// ReadEntityGroupEntities discovers native entities through a tracked read
+// lease. A delayed discovery result cannot escape its failed session epoch.
+func ReadEntityGroupEntities(inst Instance, group dcgm.Field_Entity_Group) ([]uint, error) {
+	if managed, ok := inst.(*reconnectingInstance); ok {
+		_, generation, release, err := managed.retainReadOwnerGeneration()
+		if err != nil {
+			return nil, err
+		}
+		entities, err := dcgm.GetEntityGroupEntities(group)
+		release()
+		ReportSessionError(inst, generation, err)
+		if err == nil && SessionGeneration(inst) != generation {
+			return nil, ErrDCGMUnavailable
+		}
+		return entities, err
+	}
+	if inst == nil || !inst.DCGMExists() {
+		return nil, ErrDCGMUnavailable
+	}
+	release, err := RetainLibraryForRead(inst)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return dcgm.GetEntityGroupEntities(group)
 }
 
 var newInstanceFunc = newInitializedInstance
@@ -156,12 +196,16 @@ var newInstanceFunc = newInitializedInstance
 // New creates a DCGM instance. It returns a no-op instance when a complete
 // DCGM session cannot be initialized.
 func New() (Instance, error) {
+	nativeInitializationMu.Lock()
+	defer nativeInitializationMu.Unlock()
 	return newInitializedInstance()
 }
 
 // NewWithGroupName creates a DCGM instance with a caller-owned DCGM group name.
 // It has the same initialization behavior as New.
 func NewWithGroupName(groupName string) (Instance, error) {
+	nativeInitializationMu.Lock()
+	defer nativeInitializationMu.Unlock()
 	return newInitializedInstanceWithGroupName(groupName)
 }
 
@@ -182,6 +226,8 @@ func initializeWithContext(ctx context.Context, groupName string) (Instance, err
 	initFn := newInstanceFunc
 
 	go func() {
+		nativeInitializationMu.Lock()
+		defer nativeInitializationMu.Unlock()
 		inst, err := initFnWithGroupName(initFn, groupName)
 		select {
 		case resultCh <- initializationResult{inst: inst, err: err}:
@@ -216,7 +262,8 @@ func NewWithContextAndGroupName(ctx context.Context, groupName string) (Instance
 			"error", ctx.Err(),
 			"retryInterval", dcgmReconnectInterval.String(),
 		)
-		return newReconnectingInstanceWithGroupName(NewNoOp(), dcgmReconnectInterval, groupName), nil
+		unavailable := &noOpInstance{err: fmt.Errorf("%w: DCGM initialization: %w", ErrDCGMUnavailable, ctx.Err())}
+		return newReconnectingInstanceWithGroupName(unavailable, dcgmReconnectInterval, groupName), nil
 	}
 	if inst == nil || !inst.DCGMExists() {
 		log.Logger.Warnw(
@@ -273,7 +320,7 @@ func newInitializedInstance() (Instance, error) {
 	connectedInst, err := newConnectedInstanceFunc()
 	if err != nil {
 		log.Logger.Warnw("DCGM initialization failed, returning no-op instance", "error", err)
-		return NewNoOp(), nil
+		return &noOpInstance{err: fmt.Errorf("%w: %w", ErrDCGMUnavailable, err)}, nil
 	}
 	return connectedInst, nil
 }
@@ -285,7 +332,7 @@ func newInitializedInstanceWithGroupName(groupName string) (Instance, error) {
 	connectedInst, err := connectWithGroupName(groupName)
 	if err != nil {
 		log.Logger.Warnw("DCGM initialization failed, returning no-op instance", "error", err)
-		return NewNoOp(), nil
+		return &noOpInstance{err: fmt.Errorf("%w: %w", ErrDCGMUnavailable, err)}, nil
 	}
 	return connectedInst, nil
 }
@@ -337,7 +384,7 @@ func newConnectedInstanceAt(groupName string, candidate dcgmendpoint.Candidate) 
 	}
 
 	devices, inventoryComplete, inventoryErr := queryDeviceInventoryFields(deviceIDs)
-	if IsRestartRequired(inventoryErr) {
+	if IsSessionRecoveryRequired(inventoryErr) {
 		// The live query proved that this candidate session is unusable. Let the
 		// reconnect loop build a fresh session instead of publishing this one.
 		if cleanup != nil {
@@ -385,9 +432,10 @@ type SystemHealthResult struct {
 }
 
 type instance struct {
-	dcgmExists  bool
-	groupHandle dcgm.GroupHandle
-	cleanup     func()
+	dcgmExists   bool
+	groupHandle  dcgm.GroupHandle
+	cleanup      func()
+	shutdownOnce sync.Once
 
 	inventory *deviceInventory
 
@@ -561,32 +609,38 @@ func (inst *instance) GetLatestValuesForFields(deviceID uint, fields []dcgm.Shor
 	return dcgm.GetLatestValuesForFields(deviceID, fields)
 }
 
+// Shutdown releases the native owner once. Outstanding read references keep
+// the library loaded until their callers finish.
 func (inst *instance) Shutdown() error {
-	if err := dcgm.DestroyGroup(inst.groupHandle); err != nil {
-		log.Logger.Warnw("failed to destroy custom DCGM group", "error", err)
-	} else {
-		log.Logger.Debugw("destroyed custom DCGM group")
-	}
-
-	if inst.cleanup != nil {
-		inst.cleanup()
-	}
+	inst.shutdownOnce.Do(func() {
+		if err := dcgm.DestroyGroup(inst.groupHandle); err != nil {
+			log.Logger.Warnw("failed to destroy custom DCGM group", "error", err)
+		}
+		if inst.cleanup != nil {
+			inst.cleanup()
+		}
+	})
 	return nil
 }
 
 var _ Instance = &reconnectingInstance{}
 
+// reconnectingInstance owns one native connection generation at a time.
+// Logical invalidation never waits for native RPCs; retirement and fresh
+// initialization run in the recovery worker after active reads finish.
 type reconnectingInstance struct {
-	stateMu   sync.RWMutex
-	currentMu sync.RWMutex
-	// sessionMu makes publication and resource resets atomic to native owners.
-	// Collectors take its read lock before their own setup/cleanup locks.
+	// Keep watch registrations stable while we replay them on a new connection.
+	stateMu sync.RWMutex
+	// Let setup finish before we forget the native handles it created.
 	sessionMu sync.RWMutex
-	// reconnectMu serializes reconnect and shutdown transitions.
-	// Long-running connect operations happen outside this lock.
-	reconnectMu sync.Mutex
+	// Protect connection state, and release this lock before native calls.
+	lifecycleMu sync.Mutex
 
 	current        Instance
+	retired        Instance
+	lastDevices    []DeviceInfo
+	nativeReads    sync.WaitGroup
+	outageErr      error
 	watchedSystems dcgm.HealthSystem
 	watchedFields  map[dcgm.Short]struct{}
 	groupEntities  map[uint]struct{}
@@ -597,6 +651,7 @@ type reconnectingInstance struct {
 	reconnectInterval time.Duration
 	groupName         string
 	stopCh            chan struct{}
+	wakeCh            chan struct{}
 	shutdownOnce      sync.Once
 }
 
@@ -604,6 +659,82 @@ type reconnectStateSnapshot struct {
 	groupEntities  []uint
 	watchedSystems dcgm.HealthSystem
 	watchedFields  []dcgm.Short
+}
+
+// SessionGeneration identifies the native owner associated with an operation.
+// Capture it under AcquireSession for native calls made outside this package.
+func SessionGeneration(inst Instance) uint64 {
+	if provider, ok := inst.(interface{ SessionGeneration() uint64 }); ok {
+		return provider.SessionGeneration()
+	}
+	return 0
+}
+
+// ReportSessionError schedules recovery for the generation that failed. It can
+// safely be called while holding AcquireSession or collector setup locks.
+func ReportSessionError(inst Instance, generation uint64, err error) {
+	if reporter, ok := inst.(interface{ reportSessionError(uint64, error) }); ok {
+		reporter.reportSessionError(generation, err)
+	}
+}
+
+// SessionGeneration returns the current logical generation, including changes
+// caused by invalidation and terminal shutdown.
+func (inst *reconnectingInstance) SessionGeneration() uint64 {
+	inst.lifecycleMu.Lock()
+	defer inst.lifecycleMu.Unlock()
+	return inst.generation
+}
+
+// ConnectionError returns a stable diagnostic for the current outage. Retry
+// attempts are logged separately so they do not churn backend alert metadata.
+func (inst *reconnectingInstance) ConnectionError() error {
+	inst.lifecycleMu.Lock()
+	defer inst.lifecycleMu.Unlock()
+	if inst.outageErr != nil {
+		return inst.outageErr
+	}
+	if inst.shuttingDown || inst.current == nil || !inst.current.DCGMExists() {
+		return ErrDCGMUnavailable
+	}
+	return nil
+}
+
+// detachCurrentLocked prevents new operations from retaining the failed owner.
+// The caller holds lifecycleMu; the recovery worker performs native cleanup.
+func (inst *reconnectingInstance) detachCurrentLocked() {
+	if inst.current != nil {
+		inst.lastDevices = inst.current.GetDevices()
+		inst.retired = inst.current
+		inst.current = nil
+	}
+}
+
+// reportSessionError changes logical state using only short Go locks. Delayed
+// failures from an old generation cannot invalidate a replacement session.
+func (inst *reconnectingInstance) reportSessionError(generation uint64, err error) {
+	if !IsSessionRecoveryRequired(err) {
+		return
+	}
+	inst.lifecycleMu.Lock()
+	if inst.shuttingDown || generation != inst.generation || inst.outageErr != nil {
+		inst.lifecycleMu.Unlock()
+		return
+	}
+	inst.outageErr = fmt.Errorf("%w: %w", ErrDCGMUnavailable, err)
+	inst.generation++
+	inst.detachCurrentLocked()
+	inst.lifecycleMu.Unlock()
+	log.Logger.Warnw("DCGM session unavailable; reconnecting in background", "error", err)
+	inst.wake()
+}
+
+// wake coalesces simultaneous failures into at most one pending worker signal.
+func (inst *reconnectingInstance) wake() {
+	select {
+	case inst.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func newReconnectingInstance(initial Instance, reconnectInterval time.Duration) Instance {
@@ -620,7 +751,6 @@ func newReconnectingInstanceWithGroupName(initial Instance, reconnectInterval ti
 	if groupName == "" {
 		groupName = defaultDCGMGroupName
 	}
-
 	inst := &reconnectingInstance{
 		current:           initial,
 		watchedFields:     make(map[dcgm.Short]struct{}),
@@ -628,181 +758,212 @@ func newReconnectingInstanceWithGroupName(initial Instance, reconnectInterval ti
 		reconnectInterval: reconnectInterval,
 		groupName:         groupName,
 		stopCh:            make(chan struct{}),
+		wakeCh:            make(chan struct{}, 1),
+		generation:        1,
 	}
-
+	if !initial.DCGMExists() {
+		inst.outageErr = ConnectionError(initial)
+	}
 	for _, field := range initial.GetWatchedFields() {
 		inst.watchedFields[field] = struct{}{}
 	}
-
 	go inst.reconnectLoop()
-
 	return inst
 }
 
+// reconnectLoop is the sole automatic retry worker. A stuck native call can
+// delay this worker, but cannot create overlapping native ownership or retries.
 func (inst *reconnectingInstance) reconnectLoop() {
-	retryAttempt := 0
-
-	if !inst.DCGMExists() {
-		log.Logger.Infow("DCGM unavailable, starting background reconnect loop", "retryInterval", inst.reconnectInterval.String())
-		if err := inst.reconnectNow(); err != nil {
-			if errors.Is(err, errReconnectAborted) {
-				return
-			}
-			retryAttempt++
-			log.Logger.Infow(
-				"DCGM reconnect attempt failed, will retry",
-				"attempt", retryAttempt,
-				"retryInterval", inst.reconnectInterval.String(),
-				"error", err,
-			)
-		}
-	}
-
+	// Keep retirement in this worker so cleanup cannot race with a reconnect.
+	defer inst.retireCurrent()
 	ticker := time.NewTicker(inst.reconnectInterval)
 	defer ticker.Stop()
-
+	attempt := func() {
+		if inst.DCGMExists() {
+			return
+		}
+		if err := inst.reconnectNow(); err != nil && !errors.Is(err, errReconnectAborted) {
+			log.Logger.Infow("DCGM reconnect attempt failed, will retry", "error", err, "retryInterval", inst.reconnectInterval.String())
+		}
+	}
+	attempt()
 	for {
 		select {
 		case <-inst.stopCh:
 			return
+		case <-inst.wakeCh:
+			attempt()
 		case <-ticker.C:
-			if inst.DCGMExists() {
-				continue
-			}
-			if err := inst.reconnectNow(); err != nil {
-				if errors.Is(err, errReconnectAborted) {
-					return
-				}
-				retryAttempt++
-				log.Logger.Infow(
-					"DCGM reconnect attempt failed, will retry",
-					"attempt", retryAttempt,
-					"retryInterval", inst.reconnectInterval.String(),
-					"error", err,
-				)
-				continue
-			}
-			retryAttempt = 0
+			attempt()
 		}
 	}
 }
 
-func (inst *reconnectingInstance) enrichDeviceInventoryIfIncomplete() error {
-	owner, release, err := inst.retainReadOwner()
-	if owner == nil {
-		return nil
-	} // Preserve the unavailable-inventory no-op policy.
-	if err != nil {
-		return err
+// retireCurrent runs only in the recovery worker, with new reads already blocked.
+// It resets local handles, waits for active calls, then releases the native owner.
+func (inst *reconnectingInstance) retireCurrent() {
+	warning := time.AfterFunc(nativeDrainWarningAfter, func() {
+		log.Logger.Warnw("DCGM native retirement timed out; waiting for active operations before reconnecting", "wait", nativeDrainWarningAfter.String())
+	})
+	defer warning.Stop()
+	inst.sessionMu.Lock()
+	inst.lifecycleMu.Lock()
+	old := inst.retired
+	inst.retired = nil
+	inst.lifecycleMu.Unlock()
+	if old != nil && old.DCGMExists() {
+		inst.runReconnectCallbacks()
 	}
-	defer release()
-	if !owner.DCGMExists() {
-		return nil
+	inst.sessionMu.Unlock()
+
+	// New reads are already blocked. The worker publishes the next owner only
+	// after Wait returns, so no new Add can race with this wait.
+	inst.nativeReads.Wait()
+	if old != nil {
+		_ = old.Shutdown()
 	}
-	if enricher, ok := owner.(deviceInventoryEnricher); ok {
-		return enricher.enrichDeviceInventoryIfIncomplete()
-	}
-	return nil
 }
 
-func (inst *reconnectingInstance) reconnectNow() error {
-	inst.reconnectMu.Lock()
-	if inst.shuttingDown {
-		inst.reconnectMu.Unlock()
-		return errReconnectAborted
+func (inst *reconnectingInstance) enrichDeviceInventoryIfIncomplete() error {
+	owner, generation, release, err := inst.retainReadOwnerGeneration()
+	if owner == nil {
+		return nil
 	}
-	expectedGeneration := inst.generation
-	inst.reconnectMu.Unlock()
-
-	connectedInst, err := connectWithGroupName(inst.groupName)
 	if err != nil {
 		return err
 	}
+	if enricher, ok := owner.(deviceInventoryEnricher); ok {
+		err = enricher.enrichDeviceInventoryIfIncomplete()
+	}
+	release()
+	ReportSessionError(inst, generation, err)
+	if err == nil && SessionGeneration(inst) != generation {
+		return ErrDCGMUnavailable
+	}
+	return err
+}
 
-	// Candidate connection stays outside the gate so shutdown can cancel a
-	// blocked initial connection. go-dcgm retains the active connection through
-	// Init reference counting. Publication and all resets form one transaction.
+// reconnectNow first completes old native retirement, then builds and publishes
+// one fresh connection. A failed replay never publishes a partial session.
+// Only the recovery worker calls this, so two attempts cannot run at once.
+func (inst *reconnectingInstance) reconnectNow() error {
+	inst.lifecycleMu.Lock()
+	if inst.shuttingDown {
+		inst.lifecycleMu.Unlock()
+		return errReconnectAborted
+	}
+	available := inst.outageErr == nil && inst.current != nil && inst.current.DCGMExists()
+	if available {
+		inst.lifecycleMu.Unlock()
+		return nil
+	}
+	// Retire initial no-op owners too; they own no native reference.
+	inst.detachCurrentLocked()
+	expectedGeneration := inst.generation
+	inst.lifecycleMu.Unlock()
+	inst.retireCurrent()
+
+	// This lock also waits for a timed-out initial C call and its late cleanup.
+	nativeInitializationMu.Lock()
+	inst.lifecycleMu.Lock()
+	aborted := inst.shuttingDown || inst.generation != expectedGeneration
+	inst.lifecycleMu.Unlock()
+	if aborted {
+		nativeInitializationMu.Unlock()
+		return errReconnectAborted
+	}
+	connectedInst, err := connectWithGroupName(inst.groupName)
+	nativeInitializationMu.Unlock()
+	if err != nil {
+		inst.lifecycleMu.Lock()
+		if inst.outageErr == nil {
+			inst.outageErr = fmt.Errorf("%w: %w", ErrDCGMUnavailable, err)
+		}
+		inst.lifecycleMu.Unlock()
+		return err
+	}
+	if connectedInst == nil || !connectedInst.DCGMExists() {
+		if connectedInst != nil {
+			_ = connectedInst.Shutdown()
+		}
+		return ErrDCGMUnavailable
+	}
+
 	inst.sessionMu.Lock()
 	defer inst.sessionMu.Unlock()
-	inst.reconnectMu.Lock()
-	defer inst.reconnectMu.Unlock()
+	inst.lifecycleMu.Lock()
 	if inst.shuttingDown || inst.generation != expectedGeneration {
+		inst.lifecycleMu.Unlock()
 		_ = connectedInst.Shutdown()
 		return errReconnectAborted
 	}
-
-	// Hold stateMu through replay + current swap so newly-registered watches/fields/entities
-	// cannot slip in between snapshot and swap and get lost on the newly connected instance.
+	inst.lifecycleMu.Unlock()
 	inst.stateMu.Lock()
-	snapshot := inst.snapshotStateLocked()
-	if err := inst.replayState(connectedInst, snapshot); err != nil {
+	if err := inst.replayState(connectedInst, inst.snapshotStateLocked()); err != nil {
 		inst.stateMu.Unlock()
 		_ = connectedInst.Shutdown()
 		return err
 	}
-
-	inst.currentMu.Lock()
-	previousInst := inst.current
-	inst.current = connectedInst
-	inst.currentMu.Unlock()
-	inst.stateMu.Unlock()
-
-	inst.runReconnectCallbacks()
-
-	if previousInst != nil {
-		_ = previousInst.Shutdown()
+	// Keep admission unavailable until all old outputs are reset. stateMu
+	// stays held so registrations cannot slip between replay and publication.
+	// Reset callbacks use only local collector state; they may read connection
+	// status but must not modify the desired registrations.
+	for _, callback := range inst.callbacks {
+		callback()
 	}
-
+	inst.lifecycleMu.Lock()
+	if inst.shuttingDown || inst.generation != expectedGeneration {
+		inst.lifecycleMu.Unlock()
+		inst.stateMu.Unlock()
+		_ = connectedInst.Shutdown()
+		return errReconnectAborted
+	}
+	inst.current = connectedInst
+	inst.lastDevices = connectedInst.GetDevices()
+	inst.outageErr = nil
+	inst.generation++
+	inst.lifecycleMu.Unlock()
+	inst.stateMu.Unlock()
 	log.Logger.Infow("DCGM reconnected successfully")
 	return nil
 }
 
 func (inst *reconnectingInstance) snapshotStateLocked() reconnectStateSnapshot {
 	groupEntities := make([]uint, 0, len(inst.groupEntities))
-	for entityID := range inst.groupEntities {
-		groupEntities = append(groupEntities, entityID)
+	for id := range inst.groupEntities {
+		groupEntities = append(groupEntities, id)
 	}
-
-	watchedSystems := inst.watchedSystems
-
-	watchedFields := make([]dcgm.Short, 0, len(inst.watchedFields))
-	for fieldID := range inst.watchedFields {
-		watchedFields = append(watchedFields, fieldID)
+	slices.Sort(groupEntities)
+	fields := make([]dcgm.Short, 0, len(inst.watchedFields))
+	for field := range inst.watchedFields {
+		fields = append(fields, field)
 	}
-
-	return reconnectStateSnapshot{
-		groupEntities:  groupEntities,
-		watchedSystems: watchedSystems,
-		watchedFields:  watchedFields,
-	}
+	slices.Sort(fields)
+	return reconnectStateSnapshot{groupEntities: groupEntities, watchedSystems: inst.watchedSystems, watchedFields: fields}
 }
 
 func (inst *reconnectingInstance) replayState(connectedInst Instance, snapshot reconnectStateSnapshot) error {
-	groupEntities := snapshot.groupEntities
-	watchedSystems := snapshot.watchedSystems
-	watchedFields := snapshot.watchedFields
-
-	for _, entityID := range groupEntities {
+	for _, entityID := range snapshot.groupEntities {
 		if err := connectedInst.AddEntityToGroup(entityID); err != nil {
-			return fmt.Errorf("failed to replay DCGM entity group state for entity %d: %w", entityID, err)
+			return fmt.Errorf("replay DCGM entity %d: %w", entityID, err)
 		}
 	}
-
-	if watchedSystems != 0 {
-		if err := connectedInst.AddHealthWatch(watchedSystems); err != nil {
-			return fmt.Errorf("failed to replay DCGM health watch state: %w", err)
+	if snapshot.watchedSystems != 0 {
+		if err := connectedInst.AddHealthWatch(snapshot.watchedSystems); err != nil {
+			return fmt.Errorf("replay DCGM health watches: %w", err)
 		}
 	}
-
-	if len(watchedFields) > 0 {
-		if err := connectedInst.AddFieldsToWatch(watchedFields); err != nil {
-			return fmt.Errorf("failed to replay DCGM watched fields state: %w", err)
+	if len(snapshot.watchedFields) != 0 {
+		if err := connectedInst.AddFieldsToWatch(snapshot.watchedFields); err != nil {
+			return fmt.Errorf("replay DCGM fields: %w", err)
 		}
 	}
-
 	return nil
 }
 
+// RegisterReconnectCallback registers a native-handle/cache reset. The callback
+// runs at invalidation and successful reconnect, under the session write gate.
+// It must not acquire the session gate or modify desired registrations.
 func (inst *reconnectingInstance) RegisterReconnectCallback(callback func()) {
 	if callback == nil {
 		return
@@ -812,8 +973,8 @@ func (inst *reconnectingInstance) RegisterReconnectCallback(callback func()) {
 	inst.stateMu.Unlock()
 }
 
-// AcquireSession pins session-owned resources through a native operation.
-// Reconnect callbacks run under the write lock and must not call this method.
+// AcquireSession pins setup and publication, not cached native reads. Callbacks
+// run under the write gate and must not acquire it recursively.
 func (inst *reconnectingInstance) AcquireSession() func() {
 	inst.sessionMu.RLock()
 	return inst.sessionMu.RUnlock
@@ -821,75 +982,64 @@ func (inst *reconnectingInstance) AcquireSession() func() {
 
 func (inst *reconnectingInstance) runReconnectCallbacks() {
 	inst.stateMu.RLock()
-	callbacks := make([]func(), len(inst.callbacks))
-	copy(callbacks, inst.callbacks)
+	callbacks := slices.Clone(inst.callbacks)
 	inst.stateMu.RUnlock()
-
 	for _, callback := range callbacks {
 		callback()
 	}
 }
 
-func (inst *reconnectingInstance) DCGMExists() bool {
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst == nil {
-		return false
+func (inst *reconnectingInstance) DCGMExists() bool { return inst.ConnectionError() == nil }
+
+// callRegisteredOwner applies a desired-state update to a usable native owner.
+// When unavailable, the state is already retained for the next replay.
+func (inst *reconnectingInstance) callRegisteredOwner(call func(Instance) error) error {
+	owner, generation, release, err := inst.retainReadOwnerGeneration()
+	if owner == nil {
+		return nil
 	}
-	return currentInst.DCGMExists()
+	if err != nil {
+		return err
+	}
+	err = call(owner)
+	release()
+	ReportSessionError(inst, generation, err)
+	return err
 }
 
 func (inst *reconnectingInstance) AddEntityToGroup(entityID uint) error {
 	inst.stateMu.Lock()
 	inst.groupEntities[entityID] = struct{}{}
 	inst.stateMu.Unlock()
-
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst != nil && currentInst.DCGMExists() {
-		return currentInst.AddEntityToGroup(entityID)
-	}
-	return nil
+	return inst.callRegisteredOwner(func(owner Instance) error { return owner.AddEntityToGroup(entityID) })
 }
 
 func (inst *reconnectingInstance) AddHealthWatch(system dcgm.HealthSystem) error {
 	inst.stateMu.Lock()
 	inst.watchedSystems |= system
 	inst.stateMu.Unlock()
-
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst != nil && currentInst.DCGMExists() {
-		return currentInst.AddHealthWatch(system)
-	}
-	return nil
+	return inst.callRegisteredOwner(func(owner Instance) error { return owner.AddHealthWatch(system) })
 }
 
 func (inst *reconnectingInstance) RemoveHealthWatch(system dcgm.HealthSystem) error {
 	inst.stateMu.Lock()
 	inst.watchedSystems &^= system
 	inst.stateMu.Unlock()
-
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst != nil && currentInst.DCGMExists() {
-		return currentInst.RemoveHealthWatch(system)
-	}
-	return nil
+	return inst.callRegisteredOwner(func(owner Instance) error { return owner.RemoveHealthWatch(system) })
 }
 
 func (inst *reconnectingInstance) HealthCheck(system dcgm.HealthSystem) (dcgm.HealthResult, []dcgm.Incident, error) {
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst == nil {
-		return dcgm.DCGM_HEALTH_RESULT_PASS, nil, nil
+	owner, generation, release, err := inst.retainReadOwnerGeneration()
+	if err != nil {
+		return dcgm.DCGM_HEALTH_RESULT_FAIL, nil, err
 	}
-	return currentInst.HealthCheck(system)
+	result, incidents, err := owner.HealthCheck(system)
+	release()
+	ReportSessionError(inst, generation, err)
+	if err == nil && inst.SessionGeneration() != generation {
+		return dcgm.DCGM_HEALTH_RESULT_FAIL, nil, ErrDCGMUnavailable
+	}
+	return result, incidents, err
 }
 
 func (inst *reconnectingInstance) AddFieldsToWatch(fields []dcgm.Short) error {
@@ -898,25 +1048,17 @@ func (inst *reconnectingInstance) AddFieldsToWatch(fields []dcgm.Short) error {
 		inst.watchedFields[field] = struct{}{}
 	}
 	inst.stateMu.Unlock()
-
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst != nil && currentInst.DCGMExists() {
-		return currentInst.AddFieldsToWatch(fields)
-	}
-	return nil
+	return inst.callRegisteredOwner(func(owner Instance) error { return owner.AddFieldsToWatch(fields) })
 }
 
 func (inst *reconnectingInstance) GetWatchedFields() []dcgm.Short {
 	inst.stateMu.RLock()
 	defer inst.stateMu.RUnlock()
-
 	fields := make([]dcgm.Short, 0, len(inst.watchedFields))
-	for fieldID := range inst.watchedFields {
-		fields = append(fields, fieldID)
+	for field := range inst.watchedFields {
+		fields = append(fields, field)
 	}
-
+	slices.Sort(fields)
 	return fields
 }
 
@@ -926,83 +1068,73 @@ func (inst *reconnectingInstance) RemoveFieldsFromWatch(fields []dcgm.Short) err
 		delete(inst.watchedFields, field)
 	}
 	inst.stateMu.Unlock()
-
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst != nil && currentInst.DCGMExists() {
-		return currentInst.RemoveFieldsFromWatch(fields)
-	}
-	return nil
+	return inst.callRegisteredOwner(func(owner Instance) error { return owner.RemoveFieldsFromWatch(fields) })
 }
 
-// retainReadOwner captures the owner and retains its library under one short
-// currentMu scope. Entity reads and inventory queries run after the lock is released.
-func (inst *reconnectingInstance) retainReadOwner() (Instance, func(), error) {
-	inst.currentMu.RLock()
-	defer inst.currentMu.RUnlock()
-	current := inst.current
-	if current == nil {
-		return nil, nil, fmt.Errorf("DCGM is not available")
+// retainReadOwnerGeneration tracks a read before invalidation can detach its owner.
+// Retirement waits for the read to finish, so the owner's library stays loaded.
+func (inst *reconnectingInstance) retainReadOwnerGeneration() (Instance, uint64, func(), error) {
+	inst.lifecycleMu.Lock()
+	defer inst.lifecycleMu.Unlock()
+	if inst.shuttingDown || inst.outageErr != nil || inst.current == nil || !inst.current.DCGMExists() {
+		err := inst.outageErr
+		if err == nil {
+			err = ErrDCGMUnavailable
+		}
+		return nil, inst.generation, nil, err
 	}
-	release, err := RetainLibraryForRead(current)
-	return current, release, err
+	// Recording the read under lifecycleMu keeps it ahead of invalidation.
+	inst.nativeReads.Add(1)
+	return inst.current, inst.generation, sync.OnceFunc(inst.nativeReads.Done), nil
 }
 
-// GetLatestValuesForFields retains the library during the cached query.
-// A blocked query does not hold currentMu or prevent owner replacement.
 func (inst *reconnectingInstance) GetLatestValuesForFields(deviceID uint, fields []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
-	current, release, err := inst.retainReadOwner()
+	owner, generation, release, err := inst.retainReadOwnerGeneration()
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	return current.GetLatestValuesForFields(deviceID, fields)
+	values, err := owner.GetLatestValuesForFields(deviceID, fields)
+	release()
+	ReportSessionError(inst, generation, err)
+	if err == nil && inst.SessionGeneration() != generation {
+		return nil, ErrDCGMUnavailable
+	}
+	return values, err
 }
 
 func (inst *reconnectingInstance) GetGroupHandle() dcgm.GroupHandle {
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst == nil {
+	inst.lifecycleMu.Lock()
+	defer inst.lifecycleMu.Unlock()
+	if inst.current == nil {
 		return dcgm.GroupHandle{}
 	}
-	return currentInst.GetGroupHandle()
+	return inst.current.GetGroupHandle()
 }
 
 func (inst *reconnectingInstance) GetDevices() []DeviceInfo {
-	inst.currentMu.RLock()
-	currentInst := inst.current
-	defer inst.currentMu.RUnlock()
-	if currentInst == nil {
-		return nil
+	inst.lifecycleMu.Lock()
+	defer inst.lifecycleMu.Unlock()
+	if inst.current == nil {
+		return slices.Clone(inst.lastDevices)
 	}
-	return currentInst.GetDevices()
+	return inst.current.GetDevices()
 }
 
+// Shutdown stops new operations immediately. The recovery worker cleans up
+// after active native calls finish; a blocked C call cannot safely be canceled.
 func (inst *reconnectingInstance) Shutdown() error {
-	var shutdownErr error
 	inst.shutdownOnce.Do(func() {
-		inst.reconnectMu.Lock()
+		inst.lifecycleMu.Lock()
 		inst.shuttingDown = true
 		inst.generation++
-		close(inst.stopCh)
-		inst.reconnectMu.Unlock()
-
-		// Do not hold reconnectMu while waiting: reconnect takes sessionMu
-		// before checking its generation under reconnectMu.
-		inst.sessionMu.Lock()
-		defer inst.sessionMu.Unlock()
-		inst.currentMu.Lock()
-		currentInst := inst.current
-		inst.current = nil
-		inst.currentMu.Unlock()
-
-		if currentInst != nil {
-			shutdownErr = currentInst.Shutdown()
+		inst.outageErr = ErrDCGMUnavailable
+		inst.detachCurrentLocked()
+		if inst.stopCh != nil {
+			close(inst.stopCh)
 		}
+		inst.lifecycleMu.Unlock()
 	})
-	return shutdownErr
+	return nil
 }
 
 var _ Instance = &noOpInstance{}
@@ -1012,7 +1144,15 @@ func NewNoOp() Instance {
 	return &noOpInstance{}
 }
 
-type noOpInstance struct{}
+type noOpInstance struct{ err error }
+
+// ConnectionError preserves startup diagnostics for an unavailable instance.
+func (inst *noOpInstance) ConnectionError() error {
+	if inst.err != nil {
+		return inst.err
+	}
+	return ErrDCGMUnavailable
+}
 
 func (inst *noOpInstance) DCGMExists() bool                     { return false }
 func (inst *noOpInstance) AddEntityToGroup(entityID uint) error { return nil }

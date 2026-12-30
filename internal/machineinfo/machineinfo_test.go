@@ -23,6 +23,7 @@ import (
 	"time"
 
 	apiv1 "github.com/NVIDIA/fleet-intelligence-sdk/api/v1"
+	nvidiadcgm "github.com/NVIDIA/fleet-intelligence-sdk/pkg/nvidia-query/dcgm"
 	"github.com/NVIDIA/fleet-intelligence-sdk/pkg/providers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -498,6 +499,44 @@ func TestGetMachineInfo_DCGMVersionBestEffort(t *testing.T) {
 	info, err := GetMachineInfo(nil)
 	require.NoError(t, err)
 	assert.Empty(t, info.DCGMVersion)
+}
+
+// TestGetMachineInfoWithInstanceUsesManagedVersionSource ensures runtime
+// metadata collection cannot open an independent native connection.
+func TestGetMachineInfoWithInstanceUsesManagedVersionSource(t *testing.T) {
+	originalStandalone, originalManaged := getDCGMVersion, getDCGMVersionWithInstance
+	t.Cleanup(func() {
+		getDCGMVersion, getDCGMVersionWithInstance = originalStandalone, originalManaged
+	})
+	getDCGMVersion = func() (string, error) {
+		t.Fatal("runtime machine information must not initialize DCGM independently")
+		return "", nil
+	}
+	inst := nvidiadcgm.NewNoOp()
+	getDCGMVersionWithInstance = func(got nvidiadcgm.Instance) (string, error) {
+		require.Same(t, inst, got)
+		return "4.2.3", nil
+	}
+
+	info, err := GetMachineInfoWithInstance(inst)
+	require.NoError(t, err)
+	assert.Equal(t, "4.2.3", info.DCGMVersion)
+	assert.NotEmpty(t, info.Hostname)
+}
+
+// TestGetMachineInfoWithInstanceDuringOutage keeps host metadata available even
+// when the managed DCGM version source rejects a disconnected session.
+func TestGetMachineInfoWithInstanceDuringOutage(t *testing.T) {
+	originalManaged := getDCGMVersionWithInstance
+	t.Cleanup(func() { getDCGMVersionWithInstance = originalManaged })
+	getDCGMVersionWithInstance = func(nvidiadcgm.Instance) (string, error) {
+		return "", nvidiadcgm.ErrDCGMUnavailable
+	}
+
+	info, err := GetMachineInfoWithInstance(nvidiadcgm.NewNoOp())
+	require.NoError(t, err)
+	assert.Empty(t, info.DCGMVersion)
+	assert.NotEmpty(t, info.Hostname)
 }
 
 // TestRenderTable_WithNilSubStructs tests that RenderTable handles nil sub-structs gracefully

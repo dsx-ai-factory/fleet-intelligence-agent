@@ -18,9 +18,9 @@ package dcgm
 import (
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"strconv"
+	"strings"
 
 	dcgm "github.com/NVIDIA/go-dcgm/pkg/dcgm"
 
@@ -184,41 +184,35 @@ func CheckSentinelV2(val dcgm.FieldValue_v2, args ...interface{}) bool {
 	return true
 }
 
-// IsRestartRequired returns true if the DCGM error requires process restart.
-// Fatal errors like connection loss or group destruction require clean restart.
-func IsRestartRequired(err error) bool {
+// IsSessionRecoveryRequired reports errors that invalidate native connection,
+// group, or watch state. These errors require a fresh session, not process exit.
+func IsSessionRecoveryRequired(err error) bool {
 	code, ok := dcgmErrorCode(err)
-	if !ok {
-		return false
+	if ok {
+		switch code {
+		case dcgm.DCGM_ST_CONNECTION_NOT_VALID,
+			dcgm.DCGM_ST_NOT_CONFIGURED,
+			dcgm.DCGM_ST_NOT_WATCHED:
+			return true
+		}
 	}
-	switch code {
-	case dcgm.DCGM_ST_CONNECTION_NOT_VALID,
-		dcgm.DCGM_ST_NOT_CONFIGURED,
-		dcgm.DCGM_ST_NOT_WATCHED:
-		return true
-	default:
-		return false
+	// Cleanup can join multiple native failures. A benign first error must not
+	// hide a lost connection later in that error tree.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if IsSessionRecoveryRequired(child) {
+				return true
+			}
+		}
+	} else if wrapped := errors.Unwrap(err); wrapped != nil {
+		return IsSessionRecoveryRequired(wrapped)
 	}
+	return false
 }
 
-// exitForRestartIfRequired applies the common recovery policy for a DCGM
-// session that can no longer serve its configured groups or watches. Native
-// DCGM resources cannot be safely repaired in place while caches are active,
-// so the process supervisor must restart the agent and rebuild the session.
-func exitForRestartIfRequired(component string, err error, fields ...interface{}) {
-	if !IsRestartRequired(err) {
-		return
-	}
-
-	logFields := []interface{}{"component", component}
-	logFields = append(logFields, fields...)
-	logFields = append(logFields,
-		"error", err,
-		"action", "systemd/k8s will restart agent and recreate DCGM resources",
-	)
-	log.Logger.Errorw("DCGM fatal error, exiting for restart", logFields...)
-	os.Exit(1)
-}
+// IsRestartRequired preserves the former classification API for SDK callers.
+// Deprecated: use IsSessionRecoveryRequired and report the failed session.
+func IsRestartRequired(err error) bool { return IsSessionRecoveryRequired(err) }
 
 // IsUnhealthyAPIError returns true if the DCGM API error indicates unhealthy state.
 func IsUnhealthyAPIError(err error) bool {
@@ -312,6 +306,16 @@ func dcgmErrorCode(err error) (int32, bool) {
 	}
 	var derr *dcgm.Error
 	if !errors.As(err, &derr) {
+		// Some pinned go-dcgm helpers format native errors with %s, losing the
+		// typed code. Match only the library's specific status messages.
+		switch message := err.Error(); {
+		case strings.Contains(message, "Host engine connection invalid/disconnected"):
+			return dcgm.DCGM_ST_CONNECTION_NOT_VALID, true
+		case strings.Contains(message, "Setting not configured"):
+			return dcgm.DCGM_ST_NOT_CONFIGURED, true
+		case strings.Contains(message, "Field is not being watched"):
+			return dcgm.DCGM_ST_NOT_WATCHED, true
+		}
 		if code, ok := parseDCGMErrorCodeFromString(err); ok {
 			return code, true
 		}

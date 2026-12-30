@@ -22,8 +22,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"math"
-	"os"
-	"os/exec"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -531,33 +529,115 @@ func TestReconnectCanResetDuringCachedRead(t *testing.T) {
 	require.NotSame(t, previous, c.lastCheckResult)
 }
 
-// Active-check fatal errors still request restart even if reconnect invalidated
-// the batch. Only cancellation caused by Close suppresses late teardown errors.
-func TestProfilingRestartPolicySurvivesReconnect(t *testing.T) {
-	const child = "FLEETINT_TEST_PROF_RESTART_AFTER_RESET"
-	if os.Getenv(child) == "1" {
-		comp, err := New(&components.GPUdInstance{RootCtx: context.Background()})
-		if err != nil {
-			os.Exit(2)
-		}
-		c := comp.(*component)
-		c.dcgmInstance = &mockDCGMInstance{dcgmExists: true, devices: []nvidiadcgm.DeviceInfo{{ID: 0}}}
-		c.fieldSetupComplete = true
-		c.watchedFields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
-		c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
-			c.resetAfterReconnect()
-			return nil, fmt.Errorf("dcgm request failed with error code %d", dcgm.DCGM_ST_NOT_WATCHED)
-		}
-		c.Check()
-		os.Exit(0)
+// A late error from a retired native batch must not terminate FI or replace its assessment.
+func TestProfilingLateSessionErrorAfterResetIsDiscarded(t *testing.T) {
+	comp, err := New(&components.GPUdInstance{RootCtx: context.Background()})
+	require.NoError(t, err)
+	c := comp.(*component)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+	c.dcgmInstance = &mockDCGMInstance{dcgmExists: true, devices: []nvidiadcgm.DeviceInfo{{ID: 0}}}
+	c.fieldSetupComplete = true
+	c.watchedFields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
+	previous := &checkResult{ts: time.Unix(100, 0), health: apiv1.HealthStateTypeHealthy, reason: "previous assessment"}
+	c.lastCheckResult = previous
+	c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		c.resetAfterReconnect()
+		return nil, fmt.Errorf("dcgm request failed with error code %d", dcgm.DCGM_ST_NOT_WATCHED)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestProfilingRestartPolicySurvivesReconnect$")
-	cmd.Env = append(os.Environ(), child+"=1")
-	output, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	require.ErrorAs(t, err, &exit, string(output))
-	require.Equal(t, 1, exit.ExitCode(), string(output))
-	require.Contains(t, string(output), "DCGM fatal error, exiting for restart")
+	require.Same(t, previous, c.Check())
+	require.Same(t, previous, c.lastCheckResult)
+}
+
+func TestCanceledProfilingCollectorForgetsRetiredSessionResources(t *testing.T) {
+	comp, err := New(&components.GPUdInstance{RootCtx: context.Background()})
+	require.NoError(t, err)
+	c := comp.(*component)
+	// Model selection and watch ownership retained after a failed native Close.
+	c.fieldWatches = nvidiadcgm.NewFieldWatches([]dcgm.Short{100, 1200}, time.Minute, c.watchIntervals)
+	c.watchedFields = []dcgm.Short{100, 1200}
+	c.fieldSetupComplete = true
+	previous := &checkResult{ts: time.Unix(100, 0), health: apiv1.HealthStateTypeDegraded, reason: "previous assessment"}
+	c.lastCheckResult = previous
+	generation := c.resetGeneration
+	c.cancel()
+	c.resetAfterReconnect()
+	require.Equal(t, generation+1, c.resetGeneration)
+	require.Empty(t, c.watchedFields)
+	require.False(t, c.fieldSetupComplete)
+	require.Equal(t, []dcgm.Short{100, 1200}, c.fieldWatches.Fields(), "retain configuration, not native handles")
+	require.Same(t, previous, c.lastCheckResult, "retirement must not restart health publication after cancellation")
+	require.NoError(t, c.Close())
+	require.NoError(t, c.Close())
+}
+
+type epochProfilingInstance struct {
+	mockDCGMInstance
+	epoch uint64
+}
+
+func (i *epochProfilingInstance) SessionGeneration() uint64 { return i.epoch }
+
+func TestLogicalSessionInvalidationDiscardsCachedReadBeforeReset(t *testing.T) {
+	inst := &epochProfilingInstance{epoch: 1}
+	inst.dcgmExists = true
+	inst.devices = []nvidiadcgm.DeviceInfo{{ID: 9877, UUID: "logical-epoch-test"}}
+	comp, err := New(&components.GPUdInstance{RootCtx: context.Background(), DCGMInstance: inst})
+	require.NoError(t, err)
+	c := comp.(*component)
+	c.fieldSetupComplete = true
+	c.watchedFields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+	gauge := metricDCGMFIProfSmActive.With(prometheus.Labels{"uuid": "logical-epoch-test", "gpu": "9877"})
+	gauge.Set(5)
+	previous := &checkResult{ts: time.Unix(100, 0), health: apiv1.HealthStateTypeHealthy, reason: "previous assessment"}
+	c.lastCheckResult = previous
+	c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) {
+		inst.epoch++
+		value := dcgm.FieldValue_v1{FieldID: dcgm.DCGM_FI_PROF_SM_ACTIVE, FieldType: dcgm.DCGM_FT_DOUBLE}
+		binary.LittleEndian.PutUint64(value.Value[:], math.Float64bits(99))
+		return []dcgm.FieldValue_v1{value}, nil
+	}
+	require.Same(t, previous, c.Check())
+	require.Zero(t, c.resetGeneration, "this check did not run a local reset callback")
+	raw := &dto.Metric{}
+	require.NoError(t, gauge.Write(raw))
+	require.Equal(t, float64(5), raw.GetGauge().GetValue(), "invalidated native results must not publish into another session")
+}
+
+func TestNativeReadFailurePreservesError(t *testing.T) {
+	for _, native := range []*dcgm.Error{{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID}, {Code: dcgm.DCGM_ST_TIMEOUT}} {
+		t.Run(fmt.Sprint(native.Code), func(t *testing.T) {
+			comp, err := New(&components.GPUdInstance{RootCtx: context.Background(), GPUHardwarePresent: true, DCGMInstance: &mockDCGMInstance{dcgmExists: true, devices: []nvidiadcgm.DeviceInfo{{ID: 0, UUID: "ready-test"}}}})
+			require.NoError(t, err)
+			c := comp.(*component)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			c.fieldSetupComplete = true
+			c.watchedFields = []dcgm.Short{dcgm.DCGM_FI_PROF_SM_ACTIVE}
+			failure := fmt.Errorf("native read failed: %w", native)
+			c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) { return nil, failure }
+			result := c.Check()
+			require.Equal(t, apiv1.HealthStateTypeDegraded, result.HealthStateType())
+			require.ErrorIs(t, result.(*checkResult).err, failure)
+			state := result.HealthStates()[0]
+			require.Equal(t, failure.Error(), state.Error)
+			c.readFields = func(dcgm.Field_Entity_Group, uint, []dcgm.Short) ([]dcgm.FieldValue_v1, error) { return nil, nil }
+			require.Equal(t, apiv1.HealthStateTypeHealthy, c.Check().HealthStateType())
+		})
+	}
+}
+
+func TestProfilingCapabilityErrorsDoNotHideConnectionFailures(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		err         error
+		unsupported bool
+	}{
+		{name: "hardware unsupported", err: fmt.Errorf("discovery failed: %w", &dcgm.Error{Code: dcgm.DCGM_ST_PROFILING_NOT_SUPPORTED}), unsupported: true},
+		{name: "module absent", err: fmt.Errorf("error getting supported metric groups: This request is serviced by a module of DCGM that is not currently loaded"), unsupported: true},
+		{name: "timeout", err: fmt.Errorf("discovery failed: %w", &dcgm.Error{Code: dcgm.DCGM_ST_TIMEOUT})},
+		{name: "disconnected", err: fmt.Errorf("discovery failed: %w", &dcgm.Error{Code: dcgm.DCGM_ST_CONNECTION_NOT_VALID})},
+		{name: "unknown failure", err: fmt.Errorf("discovery failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) { require.Equal(t, test.unsupported, profilingUnsupported(test.err)) })
+	}
 }

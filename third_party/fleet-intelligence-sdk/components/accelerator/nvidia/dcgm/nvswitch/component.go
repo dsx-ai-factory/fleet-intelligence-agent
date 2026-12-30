@@ -91,7 +91,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	// Add NVSwitch entities to DCGM group when DCGM is already connected.
 	if c.dcgmInstance != nil && c.dcgmInstance.DCGMExists() {
 		// Query for NVSwitch entities in the system
-		switchEntities, err := dcgm.GetEntityGroupEntities(dcgm.FE_SWITCH)
+		switchEntities, err := nvidiadcgm.ReadEntityGroupEntities(c.dcgmInstance, dcgm.FE_SWITCH)
 		if err != nil {
 			log.Logger.Warnw("failed to get NVSwitch entities", "error", err)
 		} else if len(switchEntities) > 0 {
@@ -186,6 +186,7 @@ func (c *component) Close() error {
 }
 
 func (c *component) Check() components.CheckResult {
+	generation := nvidiadcgm.SessionGeneration(c.dcgmInstance)
 	log.Logger.Infow("checking nvidia NVSwitch metrics via DCGM")
 
 	c.lastMu.RLock()
@@ -197,6 +198,11 @@ func (c *component) Check() components.CheckResult {
 
 	cr := &checkResult{ts: time.Now().UTC()}
 	defer func() {
+		release := nvidiadcgm.AcquireSession(c.dcgmInstance)
+		defer release()
+		if generation != nvidiadcgm.SessionGeneration(c.dcgmInstance) || c.ctx.Err() != nil {
+			return
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -220,7 +226,7 @@ func (c *component) Check() components.CheckResult {
 
 	// Check if NVSwitch entities exist in the system
 	// Query DCGM directly for NVSwitch entities
-	switchEntities, err := dcgm.GetEntityGroupEntities(dcgm.FE_SWITCH)
+	switchEntities, err := nvidiadcgm.ReadEntityGroupEntities(c.dcgmInstance, dcgm.FE_SWITCH)
 	if err != nil {
 		// Error condition - failed to query for NVSwitch entities
 		cr.health = apiv1.HealthStateTypeUnhealthy
@@ -302,7 +308,9 @@ func (c *component) Check() components.CheckResult {
 		cr.reason = "unknown NVSwitch health status"
 	}
 
-	dcgmcommon.EmitNewIncidentEvents(c.ctx, cr.ts, Name, EventNameIncident, c.eventBucket, prevIncidents, cr.incidents)
+	if generation == nvidiadcgm.SessionGeneration(c.dcgmInstance) {
+		dcgmcommon.EmitNewIncidentEvents(c.ctx, cr.ts, Name, EventNameIncident, c.eventBucket, prevIncidents, cr.incidents)
+	}
 
 	return cr
 }
