@@ -111,6 +111,10 @@ flowchart TD
   the failed session, waits for its in-flight native calls to finish, and
   reconnects to an existing host engine. FI does not start the host engine or
   restart its own process as part of this recovery.
+- Reconnect attempts have a 30-second cooldown after each attempt finishes,
+  including successful attempts. Failed sessions are invalidated and retired
+  before waiting for that deadline; collector error notifications cannot
+  bypass the cooldown.
 - Managed DCGM shutdown rejects new operations immediately and waits up to
   10 seconds for the recovery worker's native cleanup. If that wait expires,
   it returns a timeout error; the daemon logs a warning and continues shutdown.

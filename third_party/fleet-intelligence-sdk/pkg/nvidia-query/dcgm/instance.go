@@ -787,25 +787,24 @@ func (inst *reconnectingInstance) reconnectLoop() {
 		inst.retireCurrent()
 		close(inst.workerDone)
 	}()
-	ticker := time.NewTicker(inst.reconnectInterval)
-	defer ticker.Stop()
-	attempt := func() {
-		if inst.DCGMExists() {
-			return
-		}
-		if err := inst.reconnectNow(); err != nil && !errors.Is(err, errReconnectAborted) {
-			log.Logger.Infow("DCGM reconnect attempt failed, will retry", "error", err, "retryInterval", inst.reconnectInterval.String())
-		}
-	}
-	attempt()
+	var nextAllowed time.Time
 	for {
-		select {
-		case <-inst.stopCh:
+		if inst.DCGMExists() {
+			select {
+			case <-inst.stopCh:
+				return
+			case <-inst.wakeCh:
+			}
+			continue
+		}
+		err := inst.reconnectNow(nextAllowed)
+		if errors.Is(err, errReconnectAborted) {
 			return
-		case <-inst.wakeCh:
-			attempt()
-		case <-ticker.C:
-			attempt()
+		}
+		// Every completed attempt, including success, starts a new cooldown.
+		nextAllowed = time.Now().Add(inst.reconnectInterval)
+		if err != nil {
+			log.Logger.Infow("DCGM reconnect attempt failed, will retry", "error", err, "retryInterval", inst.reconnectInterval.String())
 		}
 	}
 }
@@ -854,25 +853,32 @@ func (inst *reconnectingInstance) enrichDeviceInventoryIfIncomplete() error {
 	return err
 }
 
-// reconnectNow first completes old native retirement, then builds and publishes
-// one fresh connection. A failed replay never publishes a partial session.
+// reconnectNow retires the unavailable owner before waiting to initialize a
+// fresh connection. A failed replay never publishes a partial session.
 // Only the recovery worker calls this, so two attempts cannot run at once.
-func (inst *reconnectingInstance) reconnectNow() error {
+func (inst *reconnectingInstance) reconnectNow(nextAllowed time.Time) error {
 	inst.lifecycleMu.Lock()
 	if inst.shuttingDown {
 		inst.lifecycleMu.Unlock()
 		return errReconnectAborted
-	}
-	available := inst.outageErr == nil && inst.current != nil && inst.current.DCGMExists()
-	if available {
-		inst.lifecycleMu.Unlock()
-		return nil
 	}
 	// Retire initial no-op owners too; they own no native reference.
 	inst.detachCurrentLocked()
 	expectedGeneration := inst.generation
 	inst.lifecycleMu.Unlock()
 	inst.retireCurrent()
+
+	// Retirement stays prompt. Cooldown holds no locks, and wake notifications
+	// cannot shorten it; shutdown can still interrupt the wait.
+	if delay := time.Until(nextAllowed); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-inst.stopCh:
+			return errReconnectAborted
+		case <-timer.C:
+		}
+	}
 
 	// This lock also waits for a timed-out initial C call and its late cleanup.
 	nativeInitializationMu.Lock()

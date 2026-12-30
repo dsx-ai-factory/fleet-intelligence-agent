@@ -512,30 +512,36 @@ func TestReconnectingInstanceReplaysDeferredState(t *testing.T) {
 }
 
 func TestReconnectingInstanceRetriesDeviceEnumerationFailure(t *testing.T) {
-	original := newConnectedInstanceFunc
-	defer func() { newConnectedInstanceFunc = original }()
-	expectedErr := errors.New("enumeration failed")
-	wantDevices := []DeviceInfo{{ID: 3, UUID: "GPU-reconnected"}}
-	connected := newMockTrackingInstance()
-	connected.devices = wantDevices
-	firstAttempt := make(chan struct{})
-	attempts := 0
-	newConnectedInstanceFunc = func() (Instance, error) {
-		attempts++
-		if attempts == 1 {
-			close(firstAttempt)
-			return nil, expectedErr
+	synctest.Test(t, func(t *testing.T) {
+		original := newConnectedInstanceFunc
+		defer func() { newConnectedInstanceFunc = original }()
+		expectedErr := errors.New("enumeration failed")
+		wantDevices := []DeviceInfo{{ID: 3, UUID: "GPU-reconnected"}}
+		connected := newMockTrackingInstance()
+		connected.devices = wantDevices
+		firstAttempt := make(chan struct{})
+		attempts := 0
+		newConnectedInstanceFunc = func() (Instance, error) {
+			attempts++
+			if attempts == 1 {
+				close(firstAttempt)
+				return nil, expectedErr
+			}
+			return connected, nil
 		}
-		return connected, nil
-	}
-	inst := recoveryTestInstance(NewNoOp())
-	stop := runRecoveryWorker(t, inst)
-	defer stop()
-	<-firstAttempt
-	require.False(t, inst.DCGMExists(), "failed enumeration must not publish a session")
-	inst.wake()
-	require.Eventually(t, inst.DCGMExists, time.Second, time.Millisecond)
-	require.Equal(t, wantDevices, inst.GetDevices())
+		inst := recoveryTestInstance(NewNoOp())
+		stop := runRecoveryWorker(t, inst)
+		defer stop()
+		<-firstAttempt
+		require.False(t, inst.DCGMExists(), "failed enumeration must not publish a session")
+		inst.wake()
+		synctest.Wait()
+		require.False(t, inst.DCGMExists(), "wake must respect the retry interval")
+		time.Sleep(inst.reconnectInterval)
+		synctest.Wait()
+		require.True(t, inst.DCGMExists())
+		require.Equal(t, wantDevices, inst.GetDevices())
+	})
 }
 
 func TestReconnectingInstanceReturnsDeferredWatchedFields(t *testing.T) {

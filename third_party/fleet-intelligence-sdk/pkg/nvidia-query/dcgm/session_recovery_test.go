@@ -20,11 +20,12 @@ import (
 // recoveryTestOwner exposes bounded test controls without loading libdcgm.
 type recoveryTestOwner struct {
 	*mockTrackingInstance
-	read           func() ([]godcgm.FieldValue_v1, error)
-	shutdownCh     chan struct{}
-	once           sync.Once
-	replayErr      error
-	beforeShutdown func()
+	read              func() ([]godcgm.FieldValue_v1, error)
+	shutdownCh        chan struct{}
+	once              sync.Once
+	replayErr         error
+	beforeHealthWatch func()
+	beforeShutdown    func()
 }
 
 func newRecoveryTestOwner() *recoveryTestOwner {
@@ -39,6 +40,9 @@ func (owner *recoveryTestOwner) GetLatestValuesForFields(uint, []godcgm.Short) (
 }
 
 func (owner *recoveryTestOwner) AddHealthWatch(system godcgm.HealthSystem) error {
+	if owner.beforeHealthWatch != nil {
+		owner.beforeHealthWatch()
+	}
 	if owner.replayErr != nil {
 		return owner.replayErr
 	}
@@ -181,31 +185,37 @@ func TestSessionRecoveryCoalescesFailuresAndRetainsFirstError(t *testing.T) {
 }
 
 func TestSessionRecoveryRejectsIncompleteReplayAndRetries(t *testing.T) {
-	inst := recoveryTestInstance(NewNoOp())
-	require.NoError(t, inst.AddHealthWatch(godcgm.DCGM_HEALTH_WATCH_THERMAL))
-	require.NoError(t, inst.AddFieldsToWatch([]godcgm.Short{100, 1200}))
-	require.NoError(t, inst.AddEntityToGroup(3), "registrations during downtime remain deferred")
-	broken, healthy := newRecoveryTestOwner(), newRecoveryTestOwner()
-	broken.replayErr = errors.New("Setting not configured")
-	original := newConnectedInstanceFunc
-	attempts := 0
-	newConnectedInstanceFunc = func() (Instance, error) {
-		attempts++
-		if attempts == 1 {
-			return broken, nil
+	synctest.Test(t, func(t *testing.T) {
+		inst := recoveryTestInstance(NewNoOp())
+		require.NoError(t, inst.AddHealthWatch(godcgm.DCGM_HEALTH_WATCH_THERMAL))
+		require.NoError(t, inst.AddFieldsToWatch([]godcgm.Short{100, 1200}))
+		require.NoError(t, inst.AddEntityToGroup(3), "registrations during downtime remain deferred")
+		broken, healthy := newRecoveryTestOwner(), newRecoveryTestOwner()
+		broken.replayErr = errors.New("Setting not configured")
+		original := newConnectedInstanceFunc
+		attempts := 0
+		newConnectedInstanceFunc = func() (Instance, error) {
+			attempts++
+			if attempts == 1 {
+				return broken, nil
+			}
+			return healthy, nil
 		}
-		return healthy, nil
-	}
-	defer func() { newConnectedInstanceFunc = original }()
-	stop := runRecoveryWorker(t, inst)
-	defer stop()
-	<-broken.shutdownCh
-	require.False(t, inst.DCGMExists(), "a failed replay must not publish a partial session")
-	inst.wake()
-	require.Eventually(t, inst.DCGMExists, time.Second, time.Millisecond)
-	require.Equal(t, godcgm.DCGM_HEALTH_WATCH_THERMAL, healthy.watchedSystems)
-	require.Contains(t, healthy.entities, uint(3))
-	require.Contains(t, healthy.watchedFields, godcgm.Short(1200))
+		defer func() { newConnectedInstanceFunc = original }()
+		stop := runRecoveryWorker(t, inst)
+		defer stop()
+		<-broken.shutdownCh
+		require.False(t, inst.DCGMExists(), "a failed replay must not publish a partial session")
+		inst.wake()
+		synctest.Wait()
+		require.False(t, inst.DCGMExists(), "wake must respect the retry interval")
+		time.Sleep(inst.reconnectInterval)
+		synctest.Wait()
+		require.True(t, inst.DCGMExists())
+		require.Equal(t, godcgm.DCGM_HEALTH_WATCH_THERMAL, healthy.watchedSystems)
+		require.Contains(t, healthy.entities, uint(3))
+		require.Contains(t, healthy.watchedFields, godcgm.Short(1200))
+	})
 }
 
 func TestSessionRecoveryWorkerReconnectsAfterRuntimeFailure(t *testing.T) {
@@ -368,5 +378,149 @@ func TestConcurrentManagedShutdownCallsHaveIndependentTimeouts(t *testing.T) {
 		resume()
 		require.ErrorIs(t, <-readDone, ErrDCGMUnavailable)
 		require.NoError(t, inst.Shutdown())
+	})
+}
+
+func TestSessionRecoveryCooldownAfterSuccessfulReplacement(t *testing.T) {
+	for _, failure := range []*godcgm.Error{{Code: godcgm.DCGM_ST_NOT_WATCHED}, {Code: godcgm.DCGM_ST_NOT_CONFIGURED}} {
+		t.Run(fmt.Sprint(failure.Code), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inst := recoveryTestInstance(newRecoveryTestOwner())
+				inst.reconnectInterval = defaultDCGMReconnectInterval
+				type attempt struct {
+					started time.Time
+					owner   *recoveryTestOwner
+				}
+				attempts := make(chan attempt, 4)
+				original := newConnectedInstanceFunc
+				newConnectedInstanceFunc = func() (Instance, error) {
+					owner := newRecoveryTestOwner()
+					attempts <- attempt{started: time.Now(), owner: owner}
+					return owner, nil
+				}
+				defer func() { newConnectedInstanceFunc = original }()
+				stop := runRecoveryWorker(t, inst)
+				defer stop()
+
+				started := time.Now()
+				ReportSessionError(inst, SessionGeneration(inst), &godcgm.Error{Code: godcgm.DCGM_ST_CONNECTION_NOT_VALID})
+				synctest.Wait()
+				require.True(t, inst.DCGMExists())
+				require.Len(t, attempts, 1)
+				connected := <-attempts
+				require.Equal(t, started, connected.started, "the first runtime replacement is immediate")
+
+				for range 2 {
+					completed := time.Now()
+					ReportSessionError(inst, SessionGeneration(inst), failure)
+					synctest.Wait()
+					require.False(t, inst.DCGMExists())
+					select {
+					case <-connected.owner.shutdownCh:
+					default:
+						t.Fatal("cooldown delayed retirement of the failed owner")
+					}
+					for range 64 {
+						inst.wake()
+					}
+					synctest.Wait()
+					require.Empty(t, attempts, "wake notifications cannot bypass cooldown")
+					time.Sleep(inst.reconnectInterval - time.Nanosecond)
+					synctest.Wait()
+					require.Empty(t, attempts)
+					time.Sleep(time.Nanosecond)
+					synctest.Wait()
+					require.Len(t, attempts, 1)
+					connected = <-attempts
+					require.Equal(t, completed.Add(inst.reconnectInterval), connected.started)
+					require.True(t, inst.DCGMExists())
+				}
+			})
+		})
+	}
+}
+
+func TestSessionRecoveryCooldownStartsAfterFailedAttemptCompletes(t *testing.T) {
+	for _, stage := range []string{"initialization", "replay and cleanup"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const nativeDelay = 45 * time.Second
+				inst := recoveryTestInstance(NewNoOp())
+				inst.reconnectInterval = defaultDCGMReconnectInterval
+				require.NoError(t, inst.AddHealthWatch(godcgm.DCGM_HEALTH_WATCH_PCIE))
+				attempts := make(chan time.Time, 4)
+				var count int
+				completedAfter := nativeDelay
+				if stage == "replay and cleanup" {
+					completedAfter += 5 * time.Second
+				}
+				original := newConnectedInstanceFunc
+				newConnectedInstanceFunc = func() (Instance, error) {
+					attempts <- time.Now()
+					count++
+					if count > 1 {
+						return newRecoveryTestOwner(), nil
+					}
+					failure := errors.New("replacement failed")
+					if stage == "initialization" {
+						time.Sleep(nativeDelay)
+						return nil, failure
+					}
+					owner := newRecoveryTestOwner()
+					owner.replayErr = failure
+					owner.beforeHealthWatch = func() { time.Sleep(nativeDelay) }
+					owner.beforeShutdown = func() { time.Sleep(5 * time.Second) }
+					return owner, nil
+				}
+				defer func() { newConnectedInstanceFunc = original }()
+				started := time.Now()
+				stop := runRecoveryWorker(t, inst)
+				defer stop()
+				synctest.Wait()
+				require.Len(t, attempts, 1)
+				require.Equal(t, started, <-attempts, "the first startup attempt is immediate")
+				for range 64 {
+					inst.wake()
+				}
+				time.Sleep(completedAfter)
+				synctest.Wait()
+				require.False(t, inst.DCGMExists())
+				require.Empty(t, attempts)
+				for range 64 {
+					inst.wake()
+				}
+				synctest.Wait()
+				require.Empty(t, attempts)
+				time.Sleep(inst.reconnectInterval - time.Nanosecond)
+				synctest.Wait()
+				require.Empty(t, attempts, "long attempts still receive a full cooldown after completion")
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				require.Len(t, attempts, 1)
+				require.Equal(t, started.Add(completedAfter+inst.reconnectInterval), <-attempts)
+				require.True(t, inst.DCGMExists())
+			})
+		})
+	}
+}
+
+func TestSessionRecoveryShutdownInterruptsCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inst := recoveryTestInstance(NewNoOp())
+		var attempts atomic.Int32
+		original := newConnectedInstanceFunc
+		newConnectedInstanceFunc = func() (Instance, error) {
+			attempts.Add(1)
+			return nil, errors.New("host engine unavailable")
+		}
+		defer func() { newConnectedInstanceFunc = original }()
+		stop := runRecoveryWorker(t, inst)
+		defer stop()
+		synctest.Wait()
+		require.Equal(t, int32(1), attempts.Load())
+		started := time.Now()
+		require.NoError(t, inst.Shutdown())
+		require.Equal(t, started, time.Now(), "shutdown must not wait for cooldown expiry")
+		require.Equal(t, int32(1), attempts.Load())
 	})
 }
