@@ -265,14 +265,11 @@ func IsTransientError(err error) bool {
 // AppendDCGMErrorType appends a human-readable DCGM error type to a reason string.
 // If the error is not a DCGM error or is unknown, the original reason is returned.
 func AppendDCGMErrorType(reason string, err error) string {
-	if err == nil {
+	code, ok := dcgmErrorCode(err)
+	if !ok {
 		return reason
 	}
-	var derr *dcgm.Error
-	if !errors.As(err, &derr) {
-		return reason
-	}
-	errorType := dcgmErrorTypeString(int32(derr.Code))
+	errorType := dcgmErrorTypeString(code)
 	if errorType == "" {
 		return reason
 	}

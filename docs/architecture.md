@@ -106,7 +106,13 @@ flowchart TD
 
 ## Dependency and failure behavior
 
-- If DCGM is unavailable, DCGM-backed GPU components degrade while non-DCGM components can continue.
+- If DCGM is unavailable on a GPU host, DCGM-backed components report `Degraded`
+  while non-DCGM components continue. Health exports retain the native failure
+  message and stable DCGM status details in the existing error and extra-info fields.
+- The component registry applies the same connection-health policy to daemon
+  reporting and one-time scans. Once connected, health checks retain their
+  existing startup and missing-data behavior; there is no additional requirement
+  to wait for usable samples before reporting health.
 - Invalid DCGM sessions recover inside the agent. One background worker retires
   the failed session, waits for its in-flight native calls to finish, and
   reconnects to an existing host engine. FI does not start the host engine or
@@ -121,6 +127,12 @@ flowchart TD
   Native teardown is never forced while calls remain active.
 - Field, health, CPU, and profiling collectors discard retired results and
   recreate their groups and watches for the new session.
+- DCGM metric vectors, including absolute counters, are reset when a session
+  retires and before a replacement session is published. Components keep their
+  existing polling loops and repopulate metrics through normal checks. This is
+  best-effort cleanup: an in-flight check can write after a reset, and a scrape
+  already in progress can still include old samples. A late series can persist
+  until another reset or, for a label set still collected, the next update.
 - A native call that never returns can delay safe reconnection. The agent keeps
   serving its other functions; it does not unload the native library underneath
   an active call or start overlapping retries. Recovery starts after an operation

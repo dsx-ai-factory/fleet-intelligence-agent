@@ -87,6 +87,10 @@ type component struct {
 // New configures CPU collection without allocating native DCGM resources.
 // Check discovers CPU entities and sets up their sampling watches when DCGM is ready.
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
+	if metricRegistrationErr != nil {
+		return nil, metricRegistrationErr
+	}
+
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	dcgmGroupNames := gpudInstance.DCGMGroupNames.WithDefaults()
 
@@ -342,7 +346,7 @@ func (c *component) Check() components.CheckResult {
 	if c.ctx.Err() == nil {
 		nvidiadcgm.ReportSessionError(c.dcgmInstance, inputs.sessionGeneration, readErr)
 	}
-	return c.publishCheck(inputs, values, cr)
+	return c.publishCheck(inputs, values, readErr, cr)
 }
 
 // prepareCheck owns both lifecycle locks only while setting up and taking a
@@ -410,7 +414,7 @@ func (c *component) readCheck(inputs cpuReadInputs) ([][]dcgm.FieldValue_v1, err
 				readErr = err
 				break
 			}
-			if readErr == nil {
+			if readErr == nil || nvidiadcgm.IsUnhealthyAPIError(err) {
 				readErr = err
 			}
 			continue
@@ -422,7 +426,7 @@ func (c *component) readCheck(inputs cpuReadInputs) ([][]dcgm.FieldValue_v1, err
 
 // publishCheck protects the generation check, gauge updates, and assessment
 // publication as one operation. Cancellation retains the last full assessment.
-func (c *component) publishCheck(inputs cpuReadInputs, values [][]dcgm.FieldValue_v1, cr *checkResult) components.CheckResult {
+func (c *component) publishCheck(inputs cpuReadInputs, values [][]dcgm.FieldValue_v1, readErr error, cr *checkResult) components.CheckResult {
 	release := nvidiadcgm.AcquireSession(c.dcgmInstance)
 	defer release()
 	c.setupMu.Lock()
@@ -451,9 +455,17 @@ func (c *component) publishCheck(inputs cpuReadInputs, values [][]dcgm.FieldValu
 			}
 		}
 
-		// CPU read errors retain the existing informational Healthy policy.
-		cr.health = apiv1.HealthStateTypeHealthy
-		cr.reason = "CPU metrics collected successfully"
+		cr.err = readErr
+		if readErr != nil {
+			cr.health = apiv1.HealthStateTypeDegraded
+			cr.reason = "failed to get DCGM CPU fields"
+			if nvidiadcgm.IsUnhealthyAPIError(readErr) {
+				cr.health = apiv1.HealthStateTypeUnhealthy
+			}
+		} else {
+			cr.health = apiv1.HealthStateTypeHealthy
+			cr.reason = "CPU metrics collected successfully"
+		}
 	}
 
 	c.lastMu.Lock()
@@ -536,6 +548,7 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		Reason:    cr.reason,
 		Error:     cr.getError(),
 		Health:    cr.health,
+		ExtraInfo: nvidiadcgm.ErrorDetails(cr.err),
 	}
 
 	return apiv1.HealthStates{state}

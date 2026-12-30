@@ -83,6 +83,10 @@ type component struct {
 // New configures profiling collection without allocating native DCGM resources.
 // Check validates hardware support and sets up sampling watches when DCGM is ready.
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
+	if metricRegistrationErr != nil {
+		return nil, metricRegistrationErr
+	}
+
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	dcgmGroupNames := gpudInstance.DCGMGroupNames.WithDefaults()
 
@@ -612,6 +616,7 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		Reason:    cr.reason,
 		Error:     cr.getError(),
 		Health:    cr.health,
+		ExtraInfo: nvidiadcgm.ErrorDetails(cr.err),
 	}
 
 	return apiv1.HealthStates{state}

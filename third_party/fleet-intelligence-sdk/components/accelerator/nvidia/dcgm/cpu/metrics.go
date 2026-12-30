@@ -73,8 +73,10 @@ var (
 	).MustCurryWith(componentLabel)
 )
 
+var metricRegistrationErr error
+
 func init() {
-	pkgmetrics.MustRegister(
+	metricRegistrationErr = pkgmetrics.RegisterForComponent(Name,
 		metricDCGMFIDevCPUTempCurrent,
 		metricDCGMFIDevCPUPowerLimit,
 		metricDCGMFIDevCPUTempWarning,
