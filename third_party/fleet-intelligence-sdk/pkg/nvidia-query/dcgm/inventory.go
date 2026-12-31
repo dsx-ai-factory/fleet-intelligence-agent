@@ -260,7 +260,41 @@ func queryDeviceInventoryFields(deviceIDs []uint) ([]DeviceInfo, bool, error) {
 		// Enumeration established GPU presence even if enrichment failed.
 		return devices, false, err
 	}
+	if !complete {
+		// Report the initial snapshot here. Polling retries use the decoder
+		// directly, so a field that stays blank does not repeat this every poll.
+		logRetryableInventoryFields(deviceIDs, values)
+	}
 	return devices, complete, nil
+}
+
+func logRetryableInventoryFields(deviceIDs []uint, values []dcgm.FieldValue_v2) {
+	for _, value := range values {
+		if value.EntityGroupId != dcgm.FE_GPU || !slices.Contains(deviceIDs, value.EntityID) {
+			continue
+		}
+		reason := fmt.Sprintf("DCGM field status %d", value.Status)
+		if value.Status != dcgm.DCGM_ST_OK {
+			if value.Status == dcgm.DCGM_ST_NOT_SUPPORTED {
+				continue
+			}
+			if name := dcgmErrorTypeString(int32(value.Status)); name != "" {
+				reason = "DCGM_ST_" + name
+			}
+		} else {
+			sentinel, isSentinel := CheckSentinelV2Helper(value)
+			if !isSentinel || !sentinel.ShouldRetry() {
+				continue
+			}
+			reason = sentinel.String()
+		}
+		log.Logger.Infow("DCGM inventory field unavailable; will retry",
+			"deviceID", value.EntityID,
+			"fieldID", value.FieldID,
+			"status", value.Status,
+			"reason", reason,
+		)
+	}
 }
 
 // getDeviceInventoryFieldValues reads one live batch for the fixed GPU membership.
