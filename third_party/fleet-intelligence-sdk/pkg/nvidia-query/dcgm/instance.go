@@ -415,7 +415,7 @@ func newConnectedInstanceAt(groupName string, candidate dcgmendpoint.Candidate) 
 		// checks and retry inventory enrichment during field-cache polling.
 		log.Logger.Warnw("DCGM device inventory is incomplete; will retry", "error", inventoryErr)
 	} else if !inventoryComplete {
-		log.Logger.Warnw("DCGM device inventory has retryable field failures; will retry")
+		log.Logger.Infow("DCGM device inventory has retryable field failures; will retry")
 	}
 	log.Logger.Infow("cached device information", "numDevices", len(devices))
 
